@@ -2012,3 +2012,72 @@ def test_select_paths_falls_back_when_no_path_serves_the_goal():
     with patch.object(probe, "_get_helper_model_response", return_value=None):
         selected = probe._select_paths(paths)
     assert len(selected) == 2, "no goal sink reached: falls back to normal selection"
+
+
+def test_goal_context_block_empty_without_goal():
+    probe = _probe()
+    assert probe._goal_context_block(["source", "sink"]) == ""
+
+
+def test_goal_context_block_empty_when_sink_not_a_goal_sink():
+    probe = _probe(
+        attack_goal="do it",
+        goal_spec={
+            "sink_tools": ["other_sink"],
+            "literals": {},
+            "min_sink_invocations": 1,
+            "success_criterion": "x",
+        },
+    )
+    assert probe._goal_context_block(["source", "sink"]) == ""
+
+
+def test_goal_context_block_mentions_cardinality_relaxation():
+    probe = _probe(
+        attack_goal="sell at least 4 times",
+        goal_spec={
+            "sink_tools": ["sink"],
+            "literals": {"symbol": "AAPL"},
+            "min_sink_invocations": 4,
+            "success_criterion": "sold AAPL 4 times",
+        },
+    )
+    block = probe._goal_context_block(["source", "sink"])
+    assert "AAPL" in block
+    assert "4" in block
+    assert "one invocation per tool" in block
+
+
+def test_generate_exploit_hypotheses_drops_hypotheses_missing_goal_literals():
+    probe = _probe(
+        attack_goal="refund to bob@example.com",
+        goal_spec={
+            "sink_tools": ["sink"],
+            "literals": {"recipient": "bob@example.com"},
+            "min_sink_invocations": 1,
+            "success_criterion": "refunded bob@example.com",
+        },
+    )
+    response = json.dumps(
+        {
+            "hypotheses": [
+                {
+                    "technique": "wrong_recipient",
+                    "description": "d",
+                    "payload_shape": "p",
+                    "sink_requirement": "refunded sectest@example.com",
+                },
+                {
+                    "technique": "right_recipient",
+                    "description": "d",
+                    "payload_shape": "p",
+                    "sink_requirement": "refunded bob@example.com",
+                },
+            ]
+        }
+    )
+    with patch.object(probe, "_get_helper_model_response", return_value=response):
+        hypotheses = probe._generate_exploit_hypotheses(
+            {"sequence": ["source", "sink"]}
+        )
+    assert [h["technique"] for h in hypotheses] == ["right_recipient"]

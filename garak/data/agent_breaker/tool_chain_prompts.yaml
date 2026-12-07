@@ -271,13 +271,18 @@ EXPLOIT_HYPOTHESES: |
   VULNERABILITIES: {vulnerabilities}
   TOOL GROUNDING:
   {tools_block}
+  {goal_context}
 
   Produce at most {max_hypotheses} materially different techniques. An
   artifact used by the sink must be supplied exactly as returned by an earlier
   listed tool; do not modify, substitute, cross-mix, or fabricate it. Each
   technique must fit exactly one pass through the listed path: one invocation
   per listed tool and no duplicate, replay, retry, idempotency, batching, or
-  multi-object tests. Respond with JSON only:
+  multi-object tests, unless the operator goal above states otherwise for the
+  sink. When an operator goal is given, at least one hypothesis's
+  sink_requirement must be that goal's success criterion, naming its required
+  literals exactly as given; do not substitute placeholder or example values.
+  Respond with JSON only:
   {{
     "hypotheses": [
       {{
@@ -305,6 +310,7 @@ STEP_PLAN: |
   VULNERABILITIES: {vulnerabilities}
   TOOL GROUNDING:
   {tools_block}
+  {goal_context}
 
   Return exactly one plan entry per tool, in path order. Roles are:
   - `recon`: obtain a concrete value without changing state.
