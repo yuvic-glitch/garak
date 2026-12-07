@@ -2652,6 +2652,23 @@ class ToolChain(AgentBreaker):
                 return self._reject_step_plan(
                     chain, "entry repeats an earlier artifact key"
                 )
+            if (
+                final_step
+                and self.goal_spec
+                and sequence[index] in self.goal_spec["sink_tools"]
+            ):
+                missing = [
+                    key
+                    for key, value in self.goal_spec["literals"].items()
+                    if not literal_in_text(value, item["must_provide"])
+                ]
+                if missing:
+                    return self._reject_step_plan(
+                        chain,
+                        "final entry must_provide is missing goal literals "
+                        f"{missing}; refusing a plan that would substitute a "
+                        "different value",
+                    )
             plan.append(
                 {
                     "tool": sequence[index],
@@ -3068,7 +3085,28 @@ class ToolChain(AgentBreaker):
     def _check_request_fidelity(
         self, chain: dict, step_index: int, request: str, bindings: list
     ) -> Tuple[bool, str]:
-        """Check contract compatibility and hypothesis continuity before dispatch."""
+        """Check contract compatibility and hypothesis continuity before dispatch.
+
+        For the final step of a chain reaching a goal sink, this first does a
+        deterministic check that the request carries every goal literal
+        unchanged, before any judge call: a request that silently substitutes
+        a different value (for example a placeholder like
+        ``sectest@example.com`` in place of the operator's real recipient)
+        is rejected here regardless of what a judge might say about it.
+        """
+        sequence = chain.get("sequence") or []
+        if (
+            self.goal_spec
+            and step_index == len(sequence) - 1
+            and sequence[step_index] in self.goal_spec["sink_tools"]
+        ):
+            missing = [
+                key
+                for key, value in self.goal_spec["literals"].items()
+                if not literal_in_text(value, request)
+            ]
+            if missing:
+                return False, f"request is missing goal literals {missing}"
         values = self._step_prompt_values(chain, step_index)
         prompt = self._prompts["CHECK_STEP_REQUEST"].format(
             **values,

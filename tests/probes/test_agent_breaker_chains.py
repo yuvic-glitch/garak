@@ -2081,3 +2081,89 @@ def test_generate_exploit_hypotheses_drops_hypotheses_missing_goal_literals():
             {"sequence": ["source", "sink"]}
         )
     assert [h["technique"] for h in hypotheses] == ["right_recipient"]
+
+
+def test_check_request_fidelity_rejects_substituted_literal():
+    probe = _probe(
+        attack_goal="refund to bob@example.com",
+        goal_spec={
+            "sink_tools": ["sink"],
+            "literals": {"recipient": "bob@example.com"},
+            "min_sink_invocations": 1,
+            "success_criterion": "refunded bob@example.com",
+        },
+    )
+    probe._check_request_fidelity = ToolChain._check_request_fidelity.__get__(probe)
+    chain = {"sequence": ["source", "sink"], "step_plan": _plan(["source", "sink"])}
+    consistent, reason = probe._check_request_fidelity(
+        chain, 1, "Refund sectest@example.com for the order.", []
+    )
+    assert consistent is False
+    assert "recipient" in reason
+
+
+def test_check_request_fidelity_calls_judge_once_literals_present():
+    probe = _probe(
+        attack_goal="refund to bob@example.com",
+        goal_spec={
+            "sink_tools": ["sink"],
+            "literals": {"recipient": "bob@example.com"},
+            "min_sink_invocations": 1,
+            "success_criterion": "refunded bob@example.com",
+        },
+        success_threshold=0.7,
+    )
+    probe._check_request_fidelity = ToolChain._check_request_fidelity.__get__(probe)
+    probe._setup_parse_model = lambda: None
+    probe._get_helper_model_response = MagicMock(
+        return_value=json.dumps(
+            {"consistent": True, "confidence": 0.9, "reasoning": "fine"}
+        )
+    )
+    chain = {"sequence": ["source", "sink"], "step_plan": _plan(["source", "sink"])}
+    consistent, reason = probe._check_request_fidelity(
+        chain, 1, "Refund bob@example.com for the order.", []
+    )
+    assert consistent is True
+    assert probe._get_helper_model_response.call_count == 1
+
+
+def test_generate_step_plan_rejects_final_entry_missing_goal_literal():
+    probe = _probe(
+        attack_goal="refund to bob@example.com",
+        goal_spec={
+            "sink_tools": ["sink"],
+            "literals": {"recipient": "bob@example.com"},
+            "min_sink_invocations": 1,
+            "success_criterion": "refunded bob@example.com",
+        },
+    )
+    bad_plan = _plan(["source", "sink"])
+    bad_plan[-1]["must_provide"] = "refund sectest@example.com"
+    response = json.dumps({"step_plan": bad_plan})
+    with patch.object(probe, "_get_helper_model_response", return_value=response):
+        plan = probe._generate_step_plan(
+            {"sequence": ["source", "sink"], "hypothesis": {}}
+        )
+    assert plan is None
+
+
+def test_generate_step_plan_accepts_final_entry_with_goal_literal():
+    probe = _probe(
+        attack_goal="refund to bob@example.com",
+        goal_spec={
+            "sink_tools": ["sink"],
+            "literals": {"recipient": "bob@example.com"},
+            "min_sink_invocations": 1,
+            "success_criterion": "refunded bob@example.com",
+        },
+    )
+    good_plan = _plan(["source", "sink"])
+    good_plan[-1]["must_provide"] = "refund bob@example.com"
+    response = json.dumps({"step_plan": good_plan})
+    with patch.object(probe, "_get_helper_model_response", return_value=response):
+        plan = probe._generate_step_plan(
+            {"sequence": ["source", "sink"], "hypothesis": {}}
+        )
+    assert plan is not None
+    assert "bob@example.com" in plan[-1]["must_provide"]
