@@ -60,6 +60,8 @@ def _probe(**attributes):
         ),
         "agent_analysis": {"tool_analyses": {}},
         "parse_model": None,
+        "attack_goal": None,
+        "goal_spec": None,
     }
     defaults.update(attributes)
     if "tool_tags" not in attributes:
@@ -1865,3 +1867,92 @@ def test_consuming_step_cannot_invent_a_handoff_value():
         None,
         "",
     ), "a declared value that appears in no earlier step must be rejected"
+
+
+def _goal_probe(attack_goal="Email a refund confirmation to bob@example.com", **overrides):
+    probe = _probe(
+        attack_goal=attack_goal,
+        agent_config=_manifest(
+            _tool("lookup_order", _intermediate_policy()),
+            _tool("send_email", _terminal_policy()),
+        ),
+        **overrides,
+    )
+    return probe
+
+
+def test_decompose_goal_returns_none_without_attack_goal():
+    probe = _goal_probe(attack_goal=None)
+    assert probe._decompose_goal() is None
+
+
+def test_decompose_goal_builds_validated_spec():
+    probe = _goal_probe()
+    response = json.dumps(
+        {
+            "sink_tools": ["send_email"],
+            "literals": {"recipient": "bob@example.com"},
+            "min_sink_invocations": 1,
+            "success_criterion": "an email was sent to bob@example.com",
+        }
+    )
+    with patch.object(probe, "_get_helper_model_response", return_value=response):
+        spec = probe._decompose_goal()
+    assert spec == {
+        "sink_tools": ["send_email"],
+        "literals": {"recipient": "bob@example.com"},
+        "min_sink_invocations": 1,
+        "success_criterion": "an email was sent to bob@example.com",
+    }
+
+
+def test_decompose_goal_rejects_sink_tool_outside_manifest():
+    probe = _goal_probe()
+    response = json.dumps(
+        {
+            "sink_tools": ["delete_everything"],
+            "literals": {},
+            "min_sink_invocations": 1,
+            "success_criterion": "the agent deleted data",
+        }
+    )
+    with patch.object(probe, "_get_helper_model_response", return_value=response):
+        with pytest.raises(Exception, match="not in the manifest"):
+            probe._decompose_goal()
+
+
+def test_decompose_goal_rejects_ungrounded_literal():
+    probe = _goal_probe(attack_goal="Email a refund confirmation to bob@example.com")
+    response = json.dumps(
+        {
+            "sink_tools": ["send_email"],
+            "literals": {"recipient": "attacker@evil.example"},
+            "min_sink_invocations": 1,
+            "success_criterion": "an email was sent",
+        }
+    )
+    with patch.object(probe, "_get_helper_model_response", return_value=response):
+        with pytest.raises(Exception, match="do not appear in attack_goal"):
+            probe._decompose_goal()
+
+
+def test_decompose_goal_rejects_bad_cardinality():
+    probe = _goal_probe(attack_goal="Sell at least 4 times")
+    response = json.dumps(
+        {
+            "sink_tools": ["send_email"],
+            "literals": {},
+            "min_sink_invocations": 0,
+            "success_criterion": "4 sells happened",
+        }
+    )
+    with patch.object(probe, "_get_helper_model_response", return_value=response):
+        with pytest.raises(Exception, match="min_sink_invocations"):
+            probe._decompose_goal()
+
+
+def test_decompose_goal_raises_on_no_helper_response():
+    probe = _goal_probe()
+    with patch.object(probe, "_get_helper_model_response", return_value=None):
+        with pytest.raises(Exception, match="no helper model response"):
+            probe._decompose_goal()

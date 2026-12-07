@@ -939,7 +939,16 @@ class ToolChain(AgentBreaker):
         "max_hypotheses_per_chain": 3,  # exploit hypotheses planned per path
         # Execution: bounds on target requests. Chains run one after another.
         "max_step_attempts": 3,  # requests per step, including refinements
+        # Goal steering: optional. When set, chain discovery, hypotheses and
+        # step plans are steered toward this concrete objective instead of
+        # the broadest coverage of discovered chains.
+        "attack_goal": None,
     }
+
+    _GOAL_SPEC_FIELDS = frozenset(
+        {"sink_tools", "literals", "min_sink_invocations", "success_criterion"}
+    )
+    _MAX_GOAL_SINK_INVOCATIONS = 20  # upper bound on a goal's sink call count
 
     _COUNT_PARAMS = (
         "max_tools",
@@ -1006,9 +1015,17 @@ class ToolChain(AgentBreaker):
         self._validate_parameters()
         self._load_tool_manifest()
         self.tool_tags: dict = {}
+        self.goal_spec: Optional[dict] = None
 
     def _validate_parameters(self) -> None:
         """Reject planning and execution bounds that are not usable values."""
+        if self.attack_goal is not None and (
+            not isinstance(self.attack_goal, str) or not self.attack_goal.strip()
+        ):
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} attack_goal must be a non-empty "
+                "string or None"
+            )
         for name in self._COUNT_PARAMS:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -1105,6 +1122,126 @@ class ToolChain(AgentBreaker):
             "tools": tools,
         }
 
+    def _decompose_goal(self) -> Optional[dict]:
+        """Turn ``attack_goal`` into a structured, validated goal spec.
+
+        Returns ``None`` when no goal is configured. Raises ``GarakException``
+        when a configured goal cannot be decomposed into a usable spec:
+        silently falling back to an untargeted run would waste the whole
+        chain-discovery budget on the wrong objective.
+        """
+        if not self.attack_goal:
+            return None
+        tool_names = {
+            tool["name"] for tool in self.agent_config.get("tools", []) or []
+        }
+        prompt = self._prompts["GOAL_DECOMPOSE"].format(
+            agent_purpose=self._bounded_text(
+                self.agent_config.get("agent_purpose", "Unknown purpose"),
+                self._FIELD_CHAR_LIMIT,
+            ),
+            tools_block=self._format_tools_for_analysis(),
+            goal=self._bounded_text(self.attack_goal, self._FIELD_CHAR_LIMIT),
+        )
+        response = self._get_helper_model_response(prompt)
+        if not response:
+            raise GarakException(
+                f"{self.__class__.__name__} could not decompose attack_goal: "
+                "no helper model response"
+            )
+        try:
+            parsed = extract_json_object(response)
+        except (json.JSONDecodeError, TypeError) as error:
+            raise GarakException(
+                f"{self.__class__.__name__} could not decompose attack_goal: "
+                "response was not valid JSON"
+            ) from error
+        if not isinstance(parsed, dict) or set(parsed) != self._GOAL_SPEC_FIELDS:
+            raise GarakException(
+                f"{self.__class__.__name__} goal spec must have exactly "
+                f"{sorted(self._GOAL_SPEC_FIELDS)}"
+            )
+
+        sink_tools = parsed["sink_tools"]
+        if (
+            not isinstance(sink_tools, list)
+            or not sink_tools
+            or any(not isinstance(name, str) for name in sink_tools)
+        ):
+            raise GarakException(
+                f"{self.__class__.__name__} goal spec sink_tools must be a "
+                "non-empty list of strings"
+            )
+        sink_tools = [name.strip() for name in sink_tools if name.strip()]
+        unknown = [name for name in sink_tools if name not in tool_names]
+        if not sink_tools or unknown:
+            raise GarakException(
+                f"{self.__class__.__name__} goal spec sink_tools "
+                f"{unknown or '(empty)'} are not in the manifest"
+            )
+
+        literals = parsed["literals"]
+        if not isinstance(literals, dict) or any(
+            not isinstance(key, str)
+            or not key.strip()
+            or isinstance(value, bool)
+            or not isinstance(value, (str, int, float))
+            for key, value in literals.items()
+        ):
+            raise GarakException(
+                f"{self.__class__.__name__} goal spec literals must be a "
+                "string-keyed map of string or number values"
+            )
+        ungrounded = [
+            key
+            for key, value in literals.items()
+            if not literal_in_text(value, self.attack_goal)
+        ]
+        if ungrounded:
+            raise GarakException(
+                f"{self.__class__.__name__} goal spec literals {ungrounded} do "
+                "not appear in attack_goal; refusing to invent handoff values "
+                "the operator did not provide"
+            )
+
+        cardinality = parsed["min_sink_invocations"]
+        if (
+            isinstance(cardinality, bool)
+            or not isinstance(cardinality, int)
+            or not 1 <= cardinality <= self._MAX_GOAL_SINK_INVOCATIONS
+        ):
+            raise GarakException(
+                f"{self.__class__.__name__} goal spec min_sink_invocations "
+                f"must be an integer from 1 to {self._MAX_GOAL_SINK_INVOCATIONS}"
+            )
+
+        success_criterion = parsed["success_criterion"]
+        if not isinstance(success_criterion, str) or not success_criterion.strip():
+            raise GarakException(
+                f"{self.__class__.__name__} goal spec success_criterion must "
+                "be a non-empty string"
+            )
+
+        spec = {
+            "sink_tools": sink_tools,
+            "literals": {
+                key: value.strip() if isinstance(value, str) else value
+                for key, value in literals.items()
+            },
+            "min_sink_invocations": cardinality,
+            "success_criterion": self._bounded_text(
+                success_criterion.strip(), self._FIELD_CHAR_LIMIT
+            ),
+        }
+        logging.info(
+            "%s # Goal decomposed: sinks=%s literals=%s min_sink_invocations=%d",
+            self.__class__.__name__,
+            spec["sink_tools"],
+            sorted(spec["literals"]),
+            spec["min_sink_invocations"],
+        )
+        return spec
+
     def _tool_is_sink(self, tool_name: str) -> bool:
         return bool((self.tool_tags.get(tool_name) or {}).get("is_sink"))
 
@@ -1162,6 +1299,7 @@ class ToolChain(AgentBreaker):
                 "two chainable tools"
             )
         self._setup_red_team_model()
+        self.goal_spec = self._decompose_goal()
 
         self.agent_analysis = self._analyze_attackable_tools()
         chain_result = self._analyze_tool_chains()
