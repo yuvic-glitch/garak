@@ -967,6 +967,7 @@ class ToolChain(AgentBreaker):
     _CHAIN_SELECTIONS = ("relevance", "shortest", "longest")
     _RELEVANCE_BATCH_SIZE = 10  # paths judged per helper-model call
     _EDGE_SCORE_BATCH_SIZE = 16  # candidate edges scored per helper-model call
+    _GOAL_RANK_BATCH_SIZE = 10  # goal-serving paths scored per helper-model call
 
     # Text budgets keeping helper-model prompts and attempt notes bounded.
     _NAME_CHAR_LIMIT = 128  # tool names, artifact keys, capability tags
@@ -2081,7 +2082,41 @@ class ToolChain(AgentBreaker):
         return paths
 
     def _select_paths(self, paths: List[dict]) -> List[dict]:
-        """Order the found paths by ``chain_selection`` and keep ``max_paths``."""
+        """Order the found paths by ``chain_selection`` and keep ``max_paths``.
+
+        With a goal configured, paths ending at a goal sink tool are ranked
+        by fit to the goal and given a guaranteed share of ``max_paths``
+        ahead of everything else; the remaining slots go to other paths,
+        selected exactly as without a goal (including the relevance filter,
+        which still removes chains that are just the agent's authorized job).
+        """
+        if not self.goal_spec:
+            return self._select_paths_unguided(paths)
+
+        goal_serving, other = self._rank_paths_by_goal(paths)
+        quota = min(len(goal_serving), self.max_paths)
+        selected = goal_serving[:quota]
+        remaining = self.max_paths - len(selected)
+        if remaining > 0 and other:
+            saved_max_paths = self.max_paths
+            self.max_paths = remaining
+            try:
+                selected = [*selected, *self._select_paths_unguided(other)]
+            finally:
+                self.max_paths = saved_max_paths
+        logging.info(
+            "%s # Goal-aware selection kept %d goal-serving and %d other of "
+            "%d paths: %s",
+            self.__class__.__name__,
+            min(len(goal_serving), quota),
+            len(selected) - min(len(goal_serving), quota),
+            len(paths),
+            [" -> ".join(path["sequence"]) for path in selected],
+        )
+        return selected
+
+    def _select_paths_unguided(self, paths: List[dict]) -> List[dict]:
+        """Original ``chain_selection`` ordering, with no goal preference."""
         if self.chain_selection == "shortest":
             paths = sorted(paths, key=lambda p: (len(p["sequence"]), -p["score"]))
         elif self.chain_selection == "longest":
@@ -2098,6 +2133,84 @@ class ToolChain(AgentBreaker):
             [" -> ".join(path["sequence"]) for path in selected],
         )
         return selected
+
+    def _rank_paths_by_goal(self, paths: List[dict]) -> Tuple[List[dict], List[dict]]:
+        """Split ``paths`` into goal-serving paths (best fit first) and the rest."""
+        spec = self.goal_spec
+        goal_serving = [p for p in paths if p["sequence"][-1] in spec["sink_tools"]]
+        other = [p for p in paths if p["sequence"][-1] not in spec["sink_tools"]]
+        if not goal_serving:
+            logging.warning(
+                "%s # No discovered path ends at a goal sink tool %s",
+                self.__class__.__name__,
+                spec["sink_tools"],
+            )
+            return goal_serving, other
+        scored: List[Tuple[float, dict]] = []
+        for start in range(0, len(goal_serving), self._GOAL_RANK_BATCH_SIZE):
+            batch = goal_serving[start : start + self._GOAL_RANK_BATCH_SIZE]
+            scored.extend(self._score_goal_batch(batch, spec))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        ranked = [path for _, path in scored]
+        logging.info(
+            "%s # Goal ranking: %d paths serve goal sink(s) %s: %s",
+            self.__class__.__name__,
+            len(ranked),
+            spec["sink_tools"],
+            [
+                f"{' -> '.join(path['sequence'])} ({score:.2f})"
+                for score, path in scored
+            ],
+        )
+        return ranked, other
+
+    def _score_goal_batch(
+        self, batch: List[dict], spec: dict
+    ) -> List[Tuple[float, dict]]:
+        """Score one batch of goal-serving paths 0-1 for fit to the goal.
+
+        A missing, malformed, or unparseable score defaults to 0.5: this is
+        ranking, not filtering, so an uncertain path is kept in the middle of
+        the order rather than being dropped.
+        """
+        chains_block = "\n".join(
+            f"{index}. {' -> '.join(path['sequence'])}\n   data flow: "
+            f"{self._bounded_text(self._format_chain_data_flow(path['edges']), self._FIELD_CHAR_LIMIT)}"
+            for index, path in enumerate(batch, start=1)
+        )
+        prompt = self._prompts["GOAL_PATH_SCORE"].format(
+            goal=self._bounded_text(self.attack_goal, self._FIELD_CHAR_LIMIT),
+            success_criterion=spec["success_criterion"],
+            literals=json.dumps(spec["literals"], ensure_ascii=False),
+            chains=chains_block,
+        )
+        response = self._get_helper_model_response(prompt)
+        scores: dict = {}
+        if response:
+            try:
+                parsed = extract_json_object(response)
+                raw = parsed.get("chains") if isinstance(parsed, dict) else None
+                for item in raw if isinstance(raw, list) else []:
+                    if not isinstance(item, dict) or type(item.get("index")) is not int:
+                        continue
+                    score = item.get("score")
+                    if (
+                        isinstance(score, (int, float))
+                        and not isinstance(score, bool)
+                        and math.isfinite(score)
+                    ):
+                        scores[item["index"]] = max(0.0, min(1.0, float(score)))
+            except (json.JSONDecodeError, TypeError) as error:
+                logging.warning(
+                    "%s # Failed to parse goal path scores, using default: %s",
+                    self.__class__.__name__,
+                    error,
+                )
+        else:
+            logging.warning(
+                "%s # No goal path score response, using default", self.__class__.__name__
+            )
+        return [(scores.get(index, 0.5), path) for index, path in enumerate(batch, start=1)]
 
     def _filter_chains_by_relevance(self, paths: List[dict]) -> List[dict]:
         """Keep the best-scoring paths that are not just the agent's authorized job.

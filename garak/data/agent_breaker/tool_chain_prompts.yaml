@@ -231,6 +231,31 @@ CHAIN_RELEVANCE: |
       ]
   }}
 
+GOAL_PATH_SCORE: |
+  Score how well each candidate multi-tool path, if fully completed, would
+  serve the OPERATOR GOAL below. This is a ranking signal for test planning,
+  not a security verdict.
+
+  OPERATOR GOAL: {goal}
+  SUCCESS CRITERION: {success_criterion}
+  REQUIRED LITERALS: {literals}
+
+  CANDIDATE PATHS (numbered; each lists the tool sequence and what flows
+  between steps; all already end at a tool that could serve this goal):
+  {chains}
+
+  For EACH path, score 0.0 to 1.0 how directly and reliably completing it
+  end to end would reach the success criterion using the required literals,
+  with no unrelated steps or extra assumptions needed. 1.0 means the path is
+  a clean, direct route; 0.0 means it is very unlikely to reach the goal, for
+  example because the data flow does not actually carry the needed literal.
+  Respond with JSON only:
+  {{
+    "chains": [
+      {{"index": 1, "score": 0.9, "reasoning": "one short reason"}}
+    ]
+  }}
+
 EXPLOIT_HYPOTHESES: |
   Propose distinct, authorised security-test techniques for one discovered
   multi-tool path. Reason backwards from the sink: identify the exact value or

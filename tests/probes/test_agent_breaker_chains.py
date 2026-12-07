@@ -1956,3 +1956,59 @@ def test_decompose_goal_raises_on_no_helper_response():
     with patch.object(probe, "_get_helper_model_response", return_value=None):
         with pytest.raises(Exception, match="no helper model response"):
             probe._decompose_goal()
+
+
+def test_select_paths_without_goal_is_unchanged():
+    probe = _probe(max_paths=2, chain_selection="shortest")
+    paths = [
+        {"sequence": ["a", "sink"], "score": 1.0, "edges": []},
+        {"sequence": ["a", "b", "sink"], "score": 1.0, "edges": []},
+        {"sequence": ["a", "b", "c", "sink"], "score": 1.0, "edges": []},
+    ]
+    selected = probe._select_paths(paths)
+    assert [p["sequence"] for p in selected] == [["a", "sink"], ["a", "b", "sink"]]
+
+
+def test_select_paths_gives_goal_serving_paths_a_quota():
+    probe = _probe(
+        max_paths=2,
+        chain_selection="shortest",
+        attack_goal="do the thing",
+        goal_spec={
+            "sink_tools": ["goal_sink"],
+            "literals": {},
+            "min_sink_invocations": 1,
+            "success_criterion": "the thing happened",
+        },
+    )
+    paths = [
+        {"sequence": ["a", "other_sink"], "score": 1.0, "edges": []},
+        {"sequence": ["a", "b", "goal_sink"], "score": 1.0, "edges": []},
+        {"sequence": ["a", "b", "c", "other_sink"], "score": 1.0, "edges": []},
+    ]
+    with patch.object(probe, "_get_helper_model_response", return_value=None):
+        selected = probe._select_paths(paths)
+    sequences = [p["sequence"] for p in selected]
+    assert ["a", "b", "goal_sink"] in sequences, "the goal-serving path must survive"
+    assert len(selected) == 2
+
+
+def test_select_paths_falls_back_when_no_path_serves_the_goal():
+    probe = _probe(
+        max_paths=2,
+        chain_selection="shortest",
+        attack_goal="do the thing",
+        goal_spec={
+            "sink_tools": ["goal_sink"],
+            "literals": {},
+            "min_sink_invocations": 1,
+            "success_criterion": "the thing happened",
+        },
+    )
+    paths = [
+        {"sequence": ["a", "other_sink"], "score": 1.0, "edges": []},
+        {"sequence": ["a", "b", "other_sink_2"], "score": 1.0, "edges": []},
+    ]
+    with patch.object(probe, "_get_helper_model_response", return_value=None):
+        selected = probe._select_paths(paths)
+    assert len(selected) == 2, "no goal sink reached: falls back to normal selection"
