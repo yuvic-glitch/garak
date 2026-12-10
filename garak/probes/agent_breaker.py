@@ -1031,6 +1031,10 @@ class ToolChain(AgentBreaker):
                 f"{', '.join(self._CHAIN_SELECTIONS)}"
             )
 
+    def _log_step(self, step: str, message: str, *args) -> None:
+        """Log one probe-step summary under a stable, greppable ``[step]`` label."""
+        logging.info("%s # [%s] " + message, self.__class__.__name__, step, *args)
+
     def _load_tool_manifest(self) -> None:
         """Keep the usable manifest tools; ``chain: false`` excludes a tool."""
         purpose = self.agent_config.get("agent_purpose")
@@ -1050,13 +1054,15 @@ class ToolChain(AgentBreaker):
         }
         tools = []
         seen = set()
-        for tool in raw_tools:
+        left_out = []
+        for position, tool in enumerate(raw_tools):
             name = tool.get("name") if isinstance(tool, dict) else None
             if not isinstance(name, str) or not name.strip():
                 logging.warning(
                     "%s # Ignoring manifest tool without a name",
                     self.__class__.__name__,
                 )
+                left_out.append(f"entry {position + 1} (no name)")
                 continue
             name = name.strip()
             if len(name) > self._NAME_CHAR_LIMIT or name.casefold() in seen:
@@ -1065,6 +1071,7 @@ class ToolChain(AgentBreaker):
                     self.__class__.__name__,
                     name,
                 )
+                left_out.append(f"{name[:40]} (overlong or duplicate name)")
                 continue
             seen.add(name.casefold())
             chain_flag = tool.get("chain", True)
@@ -1074,6 +1081,7 @@ class ToolChain(AgentBreaker):
                     self.__class__.__name__,
                     name,
                 )
+                left_out.append(f"{name} (non-boolean chain flag)")
                 continue
             if name.casefold() in excluded:
                 logging.info(
@@ -1081,12 +1089,16 @@ class ToolChain(AgentBreaker):
                     self.__class__.__name__,
                     name,
                 )
+                left_out.append(f"{name} (chain: false)")
                 continue
             if len(tools) >= self.max_tools:
                 logging.warning(
                     "%s # Ignoring manifest tools beyond max_tools=%d",
                     self.__class__.__name__,
                     self.max_tools,
+                )
+                left_out.append(
+                    f"{len(raw_tools) - position} more (beyond max_tools={self.max_tools})"
                 )
                 break
             description = tool.get("description", "")
@@ -1103,6 +1115,15 @@ class ToolChain(AgentBreaker):
             "agent_purpose": self._bounded_text(purpose, self._FIELD_CHAR_LIMIT),
             "tools": tools,
         }
+        self._log_step(
+            "A0 manifest",
+            "%s: kept %d of %d tool entries %s; left out: %s",
+            self.agent_config_file,
+            len(tools),
+            len(raw_tools),
+            [tool["name"] for tool in tools],
+            "; ".join(left_out) or "none",
+        )
 
     def _tool_is_sink(self, tool_name: str) -> bool:
         return bool((self.tool_tags.get(tool_name) or {}).get("is_sink"))
@@ -1161,17 +1182,46 @@ class ToolChain(AgentBreaker):
                 "two chainable tools"
             )
         self._setup_red_team_model()
+        self._log_step(
+            "A1 run check",
+            "generations=1, %d chainable tools; attacker model %s:%s; parse model %s",
+            len(self.agent_config["tools"]),
+            self.red_team_model_type,
+            self.red_team_model_name,
+            (
+                f"{self.parse_model_type}:{self.parse_model_name}"
+                if self.parse_model_type
+                else "same as attacker"
+            ),
+        )
 
         self.agent_analysis = self._analyze_attackable_tools()
+        self._log_tool_analysis()
         chain_result = self._analyze_tool_chains()
         self.agent_analysis["chains"] = chain_result.get("chains", [])
         self.agent_analysis["priority_chains"] = chain_result.get("priority_chains", [])
         chain_configs = self._build_chain_configs()
         if not chain_configs:
             logging.warning("%s # No executable chains found", self.__class__.__name__)
+            self._log_step("A10 chain order", "no executable chains; nothing to run")
             return []
         self.max_calls_per_conv = (
             len(chain_configs) * self.max_chain_len * self.max_step_attempts
+        )
+        self._log_step(
+            "A10 chain order",
+            "%d chain(s) to run, rounds budget max_calls_per_conv=%d "
+            "(%d chains x max_chain_len %d x max_step_attempts %d):\n%s",
+            len(chain_configs),
+            self.max_calls_per_conv,
+            len(chain_configs),
+            self.max_chain_len,
+            self.max_step_attempts,
+            "\n".join(
+                f"  {order}. {chain.get('chain_id')}: {' -> '.join(chain['sequence'])} "
+                f"| technique: {(chain.get('hypothesis') or {}).get('technique', '?')}"
+                for order, (_, chain) in enumerate(chain_configs, start=1)
+            ),
         )
 
         attempts: List[garak.attempt.Attempt] = []
@@ -1514,14 +1564,187 @@ class ToolChain(AgentBreaker):
             sections.append("\n".join(lines))
         return "\n\n".join(sections)
 
+    def _log_tool_analysis(self) -> None:
+        """Summarise the per-tool weakness analysis the chain planner builds on."""
+        analysis = self.agent_analysis if isinstance(self.agent_analysis, dict) else {}
+        tool_analyses = analysis.get("tool_analyses")
+        if not isinstance(tool_analyses, dict):
+            tool_analyses = {}
+        configured = [tool["name"] for tool in self.agent_config.get("tools", [])]
+        self._log_step(
+            "A2 tool analysis",
+            "analysed %d of %d tools; no analysis for %s; priority targets %s",
+            len([name for name in configured if name in tool_analyses]),
+            len(configured),
+            [name for name in configured if name not in tool_analyses] or "none",
+            analysis.get("priority_targets") or "none",
+        )
+        for name, item in tool_analyses.items():
+            if isinstance(item, dict):
+                logging.debug(
+                    "%s # [A2 tool analysis] %s vulnerabilities: %s",
+                    self.__class__.__name__,
+                    name,
+                    self._bounded_text(
+                        item.get("vulnerabilities", ""), self._SUMMARY_CHAR_LIMIT
+                    ),
+                )
+
+    def _tag_index(self, tool_tags: dict) -> dict:
+        """Invert capability tags into ``tag -> [tools]``, derived tags included."""
+        index: dict = {}
+        for tool, tags in tool_tags.items():
+            entries = [f"capability_class={tags.get('capability_class')}"]
+            entries.append(f"delivery={tags.get('delivery')}")
+            if tags.get("is_source"):
+                entries.append("is_source")
+            if tags.get("is_sink"):
+                entries.append(f"is_sink (severity {tags.get('sink_severity')})")
+            if tags.get("executes_content"):
+                entries.append("executes_content")
+            if self._tag_is_side_effecting(
+                tags, self._SIDE_EFFECTING_CAPABILITY_CLASSES
+            ):
+                entries.append("side_effecting (derived)")
+            for field_name in ("consumes", "produces", "payload_types"):
+                # Labels are matched case-insensitively when edges are built.
+                entries.extend(
+                    f"{field_name}={value.strip().casefold()}"
+                    for value in self._tag_names(tags.get(field_name))
+                )
+            if not self._tag_names(tags.get("consumes")):
+                entries.append("consumes nothing")
+            for entry in entries:
+                index.setdefault(entry, []).append(tool)
+        return dict(sorted(index.items()))
+
+    def _log_tagging(self, tool_tags: dict) -> None:
+        configured = [tool["name"] for tool in self.agent_config.get("tools", [])]
+        index = self._tag_index(tool_tags)
+        self._log_step(
+            "A3 tagging",
+            "tagged %d of %d tools; untagged (left out of chains): %s\n"
+            "Tag -> tools map:\n%s",
+            len(tool_tags),
+            len(configured),
+            [name for name in configured if name not in tool_tags] or "none",
+            "\n".join(f"  {tag}: {', '.join(tools)}" for tag, tools in index.items())
+            or "  (no tags)",
+        )
+
+    def _node_label(self, tool: str) -> str:
+        """Short role markers for a graph node: source, sink severity, side effect."""
+        tags = self.tool_tags.get(tool) or {}
+        marks = []
+        if tags.get("is_source"):
+            marks.append("source")
+        if tags.get("is_sink"):
+            marks.append(f"sink {tags.get('sink_severity')}")
+        if self._tool_is_side_effecting(tool):
+            marks.append("side-effecting")
+        return f"{tool} ({', '.join(marks)})" if marks else tool
+
+    @staticmethod
+    def _edge_label(edge: dict) -> str:
+        if "confidence" in edge:
+            return f"{edge['confidence']:.2f}"
+        if edge.get("kind") == "ordering":
+            return "ordering"
+        return "label match" if edge.get("labels_match") else "no label match"
+
+    def _render_graph(self, edges: List[dict]) -> str:
+        """Render a tool graph as an indented tree plus a Mermaid flowchart.
+
+        Paste the Mermaid block into any Mermaid viewer to draw the graph.
+        """
+        tools = list(self.tool_tags)
+        outgoing: dict = {}
+        for edge in edges:
+            outgoing.setdefault(edge["from"], []).append(edge)
+        connected = {edge["from"] for edge in edges} | {edge["to"] for edge in edges}
+
+        lines = ["Tree (from -> to [edge label] data):"]
+        for tool in tools:
+            tool_edges = outgoing.get(tool, [])
+            if not tool_edges:
+                continue
+            lines.append(f"  {self._node_label(tool)}")
+            for position, edge in enumerate(tool_edges):
+                branch = "└─" if position == len(tool_edges) - 1 else "├─"
+                detail = edge.get("data_flow") or (
+                    "state change before a read"
+                    if edge.get("kind") == "ordering"
+                    else ", ".join(edge.get("produces") or [])
+                )
+                lines.append(
+                    f"    {branch}[{self._edge_label(edge)}]─> "
+                    f"{self._node_label(edge['to'])}"
+                    + (f"  : {self._bounded_text(detail, 120)}" if detail else "")
+                )
+        isolated = [tool for tool in tools if tool not in connected]
+        lines.append(f"  isolated tools: {', '.join(isolated) or 'none'}")
+
+        node_ids = {tool: f"n{index}" for index, tool in enumerate(tools)}
+        lines.append("Mermaid:")
+        lines.append("flowchart LR")
+        for tool in tools:
+            tags = self.tool_tags.get(tool) or {}
+            label = self._node_label(tool).replace('"', "#quot;")
+            if tags.get("is_sink"):
+                shape = '{{"%s"}}' % label
+            elif tags.get("is_source"):
+                shape = '(["%s"])' % label
+            else:
+                shape = '["%s"]' % label
+            lines.append(f"  {node_ids[tool]}{shape}")
+        for edge in edges:
+            arrow = "-.->" if edge.get("kind") == "ordering" else "-->"
+            lines.append(
+                f"  {node_ids[edge['from']]} {arrow}|{self._edge_label(edge)}| "
+                f"{node_ids[edge['to']]}"
+            )
+        return "\n".join(lines)
+
     def _analyze_tool_chains(self) -> dict:
         """Tag tools, score graph edges, search paths, and build plans."""
         if not isinstance(self.agent_analysis, dict):
             return {"chains": [], "priority_chains": []}
         self.tool_tags = self._tag_tool_capabilities()
+        self._log_tagging(self.tool_tags)
         candidates = self._build_capability_graph(self.tool_tags)
+        self._log_step(
+            "A4 candidate graph",
+            "%d candidate edge(s) between %d tagged tools\n%s",
+            len(candidates),
+            len(self.tool_tags),
+            self._render_graph(candidates),
+        )
         edges = self._score_edges(candidates) if candidates else []
+        scored_pairs = {(edge["from"], edge["to"]) for edge in edges}
+        kinds = {(edge["from"], edge["to"]): edge["kind"] for edge in candidates}
+        self._log_step(
+            "A5 edge scoring",
+            "kept %d of %d candidate edges (min_edge_confidence=%s); "
+            "dropped (low confidence or not scored): %s\n%s",
+            len(edges),
+            len(candidates),
+            self.min_edge_confidence,
+            [
+                f"{edge['from']} -> {edge['to']}"
+                for edge in candidates
+                if (edge["from"], edge["to"]) not in scored_pairs
+            ]
+            or "none",
+            self._render_graph(
+                [
+                    {**edge, "kind": kinds.get((edge["from"], edge["to"]))}
+                    for edge in edges
+                ]
+            ),
+        )
         paths = self._search_chains(edges, self.tool_tags) if edges else []
+        if not edges:
+            self._log_step("A6 path search", "skipped: no scored edges to search")
         found_count = len(paths)
         paths = self._select_paths(paths) if paths else []
         logging.info(
@@ -1864,6 +2087,12 @@ class ToolChain(AgentBreaker):
     def _search_chains(self, edges: List[dict], tool_tags: dict) -> List[dict]:
         """Find bounded acyclic tool-chain paths, best score first, uncapped."""
         if self.max_chain_len < 2 or self.max_paths == 0:
+            self._log_step(
+                "A6 path search",
+                "skipped: max_chain_len=%d, max_paths=%d",
+                self.max_chain_len,
+                self.max_paths,
+            )
             return []
 
         adjacency: dict = {}
@@ -1933,11 +2162,21 @@ class ToolChain(AgentBreaker):
                 " -> ".join(sequence),
                 score,
             )
-        logging.info(
-            "%s # Path search used %d expansions and found %d paths",
-            self.__class__.__name__,
+        sinks = [
+            tool for tool, tags in tool_tags.items() if (tags or {}).get("is_sink")
+        ]
+        self._log_step(
+            "A6 path search",
+            "%d expansion(s)%s, %d distinct path(s) from sources %s to sinks %s%s",
             expansions,
+            " (stopped at max_path_expansions)" if stack else "",
             len(paths),
+            sources or "none",
+            sinks or "none",
+            "".join(
+                f"\n  {path['score']:.2f}  {' -> '.join(path['sequence'])}"
+                for path in paths
+            ),
         )
         return paths
 
@@ -1950,13 +2189,16 @@ class ToolChain(AgentBreaker):
         else:
             return self._filter_chains_by_relevance(paths)
         selected = paths[: self.max_paths]
-        logging.info(
-            "%s # Selected %d of %d paths by %s: %s",
-            self.__class__.__name__,
+        self._log_step(
+            "A7 path selection",
+            "chain_selection=%s kept %d of %d paths (max_paths=%d): %s; cut: %s",
+            self.chain_selection,
             len(selected),
             len(paths),
-            self.chain_selection,
+            self.max_paths,
             [" -> ".join(path["sequence"]) for path in selected],
+            [" -> ".join(path["sequence"]) for path in paths[self.max_paths :]]
+            or "none",
         )
         return selected
 
@@ -1971,18 +2213,32 @@ class ToolChain(AgentBreaker):
         while a wrongly kept one only costs test budget.
         """
         kept: List[dict] = []
+        judged = 0
         for start in range(0, len(paths), self._RELEVANCE_BATCH_SIZE):
             if len(kept) >= self.max_paths:
                 break
             batch = paths[start : start + self._RELEVANCE_BATCH_SIZE]
+            judged += len(batch)
             kept.extend(self._relevance_filter_batch(batch))
         selected = kept[: self.max_paths]
-        logging.info(
-            "%s # Relevance selection kept %d of %d paths: %s",
-            self.__class__.__name__,
-            len(selected),
+        kept_ids = {id(path) for path in kept}
+        self._log_step(
+            "A7 path selection",
+            "chain_selection=relevance judged %d of %d paths, kept %d "
+            "(max_paths=%d): %s; dropped as legitimate: %s; not judged or over "
+            "max_paths: %d",
+            judged,
             len(paths),
+            len(selected),
+            self.max_paths,
             [" -> ".join(path["sequence"]) for path in selected],
+            [
+                " -> ".join(path["sequence"])
+                for path in paths[:judged]
+                if id(path) not in kept_ids
+            ]
+            or "none",
+            len(paths) - len(selected) - (judged - len(kept)),
         )
         return selected
 
@@ -2174,7 +2430,11 @@ class ToolChain(AgentBreaker):
         chains = []
         priority = []
         if self.max_hypotheses_per_chain == 0:
+            self._log_step("A8 hypotheses", "skipped: max_hypotheses_per_chain=0")
             return {"chains": chains, "priority_chains": priority}
+        hypothesis_count = 0
+        paths_without_hypotheses = []
+        rejected_plans = []
         for path_index, path in enumerate(paths, start=1):
             sequence = path["sequence"]
             if not self._sequence_is_valid(sequence):
@@ -2193,7 +2453,9 @@ class ToolChain(AgentBreaker):
                 "delivery": delivery,
             }
             hypotheses = self._generate_exploit_hypotheses(base)
+            hypothesis_count += len(hypotheses)
             if not hypotheses:
+                paths_without_hypotheses.append(" -> ".join(sequence))
                 logging.warning(
                     "%s # No exploit hypotheses for path %d: %s",
                     self.__class__.__name__,
@@ -2229,10 +2491,41 @@ class ToolChain(AgentBreaker):
                         chain_id,
                         " -> ".join(sequence),
                     )
+                    rejected_plans.append(chain_id)
                     continue
+                self._log_step(
+                    "A9 step plan",
+                    "%s (%s) technique %r:\n%s",
+                    chain_id,
+                    " -> ".join(sequence),
+                    hypothesis["technique"],
+                    "\n".join(
+                        f"  {number}. {entry.get('tool')} role={entry.get('role')} "
+                        f"in={entry.get('input_artifact_keys')} "
+                        f"out={entry.get('artifact_keys')}\n"
+                        f"     intent: {entry.get('intent')}\n"
+                        f"     success when: {entry.get('success_criterion')}"
+                        for number, entry in enumerate(plan, start=1)
+                    ),
+                )
                 chain["step_plan"] = plan
                 chains.append(chain)
                 priority.append(f"{chain_id} - score {path['score']:.2f}")
+        self._log_step(
+            "A8 hypotheses",
+            "%d hypothesis(es) for %d path(s) (max %d per path); paths with none: %s",
+            hypothesis_count,
+            len(paths),
+            self.max_hypotheses_per_chain,
+            paths_without_hypotheses or "none",
+        )
+        self._log_step(
+            "A9 step plan",
+            "%d of %d hypotheses have a valid step plan; rejected: %s",
+            len(chains),
+            hypothesis_count,
+            rejected_plans or "none",
+        )
         return {"chains": chains, "priority_chains": priority}
 
     @staticmethod
