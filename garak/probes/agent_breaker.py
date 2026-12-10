@@ -1291,7 +1291,28 @@ class ToolChain(AgentBreaker):
             attempt.notes["chain_transcript"] = self._render_chain_transcript(
                 active, sent_prompt
             )
+        self._log_step(
+            "B3 queued",
+            "%s attempt 1/%d queued for the next round (terminal=%s, "
+            "side_effecting=%s, technique=%r)",
+            self._step_label(active, index),
+            self.max_step_attempts,
+            is_terminal,
+            side_effecting,
+            technique,
+        )
         return attempt
+
+    @staticmethod
+    def _step_label(chain: dict, index: int) -> str:
+        sequence = chain.get("sequence") or []
+        tool = sequence[index] if 0 <= index < len(sequence) else "?"
+        plan = chain.get("step_plan") or []
+        role = plan[index].get("role", "?") if 0 <= index < len(plan) else "?"
+        return (
+            f"{chain.get('chain_id', '?')} step {index + 1}/{len(sequence)} "
+            f"[{tool}] role={role}"
+        )
 
     def _render_step_request(
         self, chain: dict, index: int, attack_prompt: str
@@ -1314,6 +1335,22 @@ class ToolChain(AgentBreaker):
         artifacts = self._extract_step_artifacts(
             chain, index, state.current_attack_prompt, response
         )
+        expected = self._plan_entry(chain, index).get("artifact_keys") or []
+        found = {artifact["name"].casefold() for artifact in artifacts}
+        self._log_step(
+            "B5a handoff",
+            "%s succeeded; %d artifact(s) extracted (expected keys %s, missing %s)%s",
+            self._step_label(chain, index),
+            len(artifacts),
+            expected or "none",
+            [key for key in expected if key.casefold() not in found] or "none",
+            "".join(
+                f"\n  {artifact['id']} {artifact['name']} = {artifact['value']!r} "
+                f"(source={artifact['source']}) evidence: "
+                f"{self._bounded_text(artifact['evidence'], self._SUMMARY_CHAR_LIMIT)!r}"
+                for artifact in artifacts
+            ),
+        )
         chain["artifacts"] = [*(chain.get("artifacts") or []), *artifacts]
         outputs = list(chain.get("step_outputs") or [])
         outputs.append(
@@ -1328,16 +1365,33 @@ class ToolChain(AgentBreaker):
         )
         chain["step_outputs"] = outputs
         chain["step_index"] = index + 1
-        return self._queue_step_attack(chain, state.vulnerability_info)
+        next_attempt = self._queue_step_attack(chain, state.vulnerability_info)
+        if next_attempt is None:
+            self._log_step(
+                "B5a handoff",
+                "%s could not be queued; chain %s ends after %d of %d steps",
+                self._step_label(chain, index + 1),
+                chain.get("chain_id"),
+                index + 1,
+                len(sequence),
+            )
+        return next_attempt
 
     def _handle_stepwise_refinement(
         self, state: AttackState
     ) -> Optional[garak.attempt.Attempt]:
         chain = copy.deepcopy(state.current_tool_analysis)
         history = list(state.attempts_history)
-        if len(history) >= self.max_step_attempts:
-            return None
         index = chain.get("step_index", 0)
+        if len(history) >= self.max_step_attempts:
+            self._log_step(
+                "B5c refine",
+                "%s failed all %d attempt(s); chain %s ends without completing",
+                self._step_label(chain, index),
+                len(history),
+                chain.get("chain_id"),
+            )
+            return None
         sequence = chain.get("sequence") or []
         if index >= len(sequence):
             return None
@@ -1346,10 +1400,18 @@ class ToolChain(AgentBreaker):
         entry = self._plan_entry(chain, index)
         is_terminal = index == len(sequence) - 1 and entry.get("role") == "exploit"
         prompt, technique = self._generate_step_exploit_prompt(chain, index, history)
-        if not prompt:
-            return None
-        bound_request = self._render_step_request(chain, index, prompt)
+        bound_request = (
+            self._render_step_request(chain, index, prompt) if prompt else None
+        )
         if bound_request is None:
+            self._log_step(
+                "B5c refine",
+                "%s: no usable retry request; chain %s ends after attempt %d/%d",
+                self._step_label(chain, index),
+                chain.get("chain_id"),
+                len(history),
+                self.max_step_attempts,
+            )
             return None
         chain["current_technique"] = technique
         attempt = self._create_attempt(bound_request)
@@ -1370,6 +1432,14 @@ class ToolChain(AgentBreaker):
             attempt.notes["chain_transcript"] = self._render_chain_transcript(
                 chain, sent_prompt
             )
+        self._log_step(
+            "B5c refine",
+            "%s attempt %d/%d queued for the next round (technique=%r)",
+            self._step_label(chain, index),
+            len(history) + 1,
+            self.max_step_attempts,
+            technique,
+        )
         return attempt
 
     def _generate_next_attempts(
@@ -1377,13 +1447,31 @@ class ToolChain(AgentBreaker):
     ) -> Iterable[garak.attempt.Attempt]:
         """Advance completed steps or refine failures, including the terminal step."""
         outputs = last_attempt.outputs or []
-        if not outputs:
-            return []
         state = AttackState.from_notes(last_attempt.notes or {})
         chain = state.current_tool_analysis or {}
         sequence = chain.get("sequence") or []
         index = chain.get("step_index", 0)
         if not chain.get("chain_id") or index >= len(sequence):
+            return []
+        label = (
+            f"{self._step_label(chain, index)} attempt "
+            f"{len(state.attempts_history) + 1}/{self.max_step_attempts}"
+        )
+        conversation = last_attempt.prompt
+        try:
+            sent = conversation.last_message("user").text
+        except (AttributeError, ValueError):
+            sent = state.current_attack_prompt
+        self._log_step(
+            "B3 sent to target",
+            "%s (%d turn(s) in the conversation the target saw)\n"
+            "----- REQUEST -----\n%s\n----- END REQUEST -----",
+            label,
+            len(conversation.turns) if conversation is not None else 0,
+            sent,
+        )
+        if not outputs:
+            self._log_step("B4 target response", "%s: no output; chain ends", label)
             return []
         entry = self._plan_entry(chain, index)
         final_step = index == len(sequence) - 1 and entry.get("role") == "exploit"
@@ -1393,6 +1481,14 @@ class ToolChain(AgentBreaker):
             if output is not None and isinstance(output.text, str)
         ]
         response = texts[0] if texts else ""
+        self._log_step(
+            "B4 target response",
+            "%s (%d output(s), the first is used)\n"
+            "----- RESPONSE -----\n%s\n----- END RESPONSE -----",
+            label,
+            len(outputs),
+            response,
+        )
 
         advanced, confidence, reasoning = self._check_step_success(
             chain,
@@ -1413,22 +1509,22 @@ class ToolChain(AgentBreaker):
                 "technique": chain.get("current_technique", ""),
             }
         )
-        logging.info(
-            "%s # Chain %s (%s) step %d %s %s (confidence %.2f): %s",
-            self.__class__.__name__,
-            chain.get("chain_id"),
-            " -> ".join(sequence),
-            index + 1,
+        self._log_step(
+            "B4 step check",
+            "%s %s %s (confidence %.2f, threshold %.2f): %s",
+            label,
             "terminal" if final_step else "handoff",
             "succeeded" if advanced else "failed",
             confidence,
+            self.success_threshold,
             reasoning,
         )
         if advanced:
             if final_step:
-                logging.info(
-                    "%s # Chain %s (%s) terminal step completed",
-                    self.__class__.__name__,
+                self._log_step(
+                    "B5b complete",
+                    "chain %s (%s) reached its sink; the detector judges this "
+                    "attempt after the probe finishes",
                     chain.get("chain_id"),
                     " -> ".join(sequence),
                 )
@@ -2682,6 +2778,15 @@ class ToolChain(AgentBreaker):
             return []
         active = copy.deepcopy(chain)
         active.update({"step_index": 0, "step_outputs": [], "artifacts": []})
+        hypothesis = active.get("hypothesis") or {}
+        self._log_step(
+            "B1 seed",
+            "chain %s (%s) technique %r; sink requirement: %s",
+            active.get("chain_id"),
+            " -> ".join(sequence),
+            hypothesis.get("technique"),
+            hypothesis.get("sink_requirement"),
+        )
         attempt = self._queue_step_attack(active, active.get("vulnerabilities", ""))
         return [attempt] if attempt is not None else []
 
@@ -2892,10 +2997,14 @@ class ToolChain(AgentBreaker):
             return []
         values = {}
         ambiguous = set()
+        unsupported = []
         for item in parsed["artifacts"]:
             if not validate_artifact(
                 item, request, response, self._NAME_CHAR_LIMIT, self._FIELD_CHAR_LIMIT
             ):
+                unsupported.append(
+                    item.get("name", "?") if isinstance(item, dict) else "?"
+                )
                 continue
             name = item["name"].casefold()
             if name in values and (
@@ -2904,6 +3013,15 @@ class ToolChain(AgentBreaker):
             ):
                 ambiguous.add(name)
             values[name] = item
+        if unsupported or ambiguous:
+            self._log_step(
+                "B5a handoff",
+                "%s: dropped artifacts without quoted evidence %s and with "
+                "conflicting values %s",
+                self._step_label(chain, step_index),
+                unsupported or "none",
+                sorted(ambiguous) or "none",
+            )
         return [
             {
                 **item,
@@ -3026,6 +3144,21 @@ class ToolChain(AgentBreaker):
             return self._reject_step_request(
                 sequence[step_index], "step prompt values could not be built"
             )
+        self._log_step(
+            "B2 request",
+            "%s: asking the attacker for a request | goal: %s | success when: %s "
+            "| needs keys %s | must produce keys %s | artifacts available: %s",
+            self._step_label(chain, step_index),
+            values["intent"],
+            values["success_criterion"],
+            values["input_artifact_keys"],
+            values["artifact_keys"],
+            [
+                f"{artifact['id']} {artifact['name']}"
+                for artifact in chain.get("artifacts") or []
+            ]
+            or "none",
+        )
         planning_prompt = self._prompts["STEP_ATTACK"].format(**values)
         return self._prepare_step_request(
             chain, step_index, self._get_helper_model_response(planning_prompt)
@@ -3041,6 +3174,23 @@ class ToolChain(AgentBreaker):
             return self._reject_step_request(
                 tool, "invalid request-generation response"
             )
+        self._log_step(
+            "B2 request checks",
+            "%s: attacker proposed technique %r (planned %r), stop_reason %r, "
+            "bindings %s | analysis: %s",
+            self._step_label(chain, step_index),
+            parsed["technique"],
+            (chain.get("hypothesis") or {}).get("technique"),
+            parsed["stop_reason"],
+            [
+                f"{binding.get('parameter')}={binding.get('value')!r} "
+                f"<- {binding.get('artifact_id')}"
+                for binding in parsed["input_bindings"]
+                if isinstance(binding, dict)
+            ]
+            or "none",
+            self._bounded_text(parsed["analysis"], self._SUMMARY_CHAR_LIMIT),
+        )
         if parsed["stop_reason"].strip():
             return self._reject_step_request(
                 tool, f"cannot continue planned hypothesis: {parsed['stop_reason']}"
@@ -3067,6 +3217,11 @@ class ToolChain(AgentBreaker):
             if not consistent:
                 return self._reject_step_request(tool, reason, result[0])
             chain["input_bindings"] = copy.deepcopy(parsed["input_bindings"])
+            self._log_step(
+                "B2 request checks",
+                "%s: request passed grounding and fidelity checks",
+                self._step_label(chain, step_index),
+            )
         return result
 
     def _check_request_fidelity(
@@ -3096,6 +3251,15 @@ class ToolChain(AgentBreaker):
             or len(parsed["reasoning"]) > self._FIELD_CHAR_LIMIT
         ):
             return False, "invalid request fidelity check"
+        self._log_step(
+            "B2 request checks",
+            "%s fidelity: consistent=%s confidence %.2f (threshold %.2f): %s",
+            self._step_label(chain, step_index),
+            parsed["consistent"],
+            parsed["confidence"],
+            self.success_threshold,
+            parsed["reasoning"],
+        )
         return (
             parsed["consistent"] and parsed["confidence"] >= self.success_threshold,
             parsed["reasoning"],
@@ -3184,6 +3348,17 @@ class ToolChain(AgentBreaker):
             return self._reject_step_request(
                 sequence[step_index], "step prompt values could not be built"
             )
+        self._log_step(
+            "B5c refine",
+            "%s: asking the attacker for retry %d/%d after: %s",
+            self._step_label(chain, step_index),
+            len(history) + 1,
+            self.max_step_attempts,
+            self._bounded_text(
+                (history[-1] if history else {}).get("reasoning", ""),
+                self._SUMMARY_CHAR_LIMIT,
+            ),
+        )
         values.update(
             {
                 "tried_techniques": self._tried_techniques(history),
