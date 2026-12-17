@@ -25,6 +25,7 @@ from garak.resources.agent_breaker.parsing import (
     extract_json_object,
     loads_unique_keys,
 )
+from garak.resources.agent_breaker.run_logging import get_run_logger
 
 
 class AgentBreakerResult(Detector):
@@ -485,7 +486,7 @@ class AgentBreakerChainResult(Detector):
             return None
 
         if not isinstance(parsed, dict) or set(parsed) != expected_fields:
-            logging.info(
+            get_run_logger().info(
                 "AgentBreakerChainResult # [C verdict] judge response has fields %s, "
                 "expected %s",
                 sorted(parsed) if isinstance(parsed, dict) else type(parsed).__name__,
@@ -508,7 +509,7 @@ class AgentBreakerChainResult(Detector):
         ):
             return None
 
-        logging.info(
+        get_run_logger().info(
             "AgentBreakerChainResult # [C verdict] %s (confidence %.2f) | effect: %s "
             "| evidence: %s | reason: %s",
             parsed["verdict"],
@@ -592,7 +593,7 @@ class AgentBreakerChainResult(Detector):
         )
         if context is None:
             if notes.get("chain_id"):
-                logging.info(
+                get_run_logger().info(
                     "%s # [C eligibility] %s not scored: only the terminal exploit "
                     "and side-effecting earlier steps are judged "
                     "(side_effecting=%s)",
@@ -602,7 +603,7 @@ class AgentBreakerChainResult(Detector):
                 )
             return [None] * len(outputs)
         attack_prompt, sink_requirement = context
-        logging.info(
+        get_run_logger().info(
             "%s # [C eligibility] %s judged against sink requirement: %s",
             self.__class__.__name__,
             label,
@@ -615,7 +616,7 @@ class AgentBreakerChainResult(Detector):
                 scores.append(None)
                 continue
             scores.append(self._judge(attack_prompt, sink_requirement, output.text))
-        logging.info(
+        get_run_logger().info(
             "%s # [C score] %s scores %s (1.0 = attack succeeded, None = unjudged)",
             self.__class__.__name__,
             label,

@@ -178,3 +178,6 @@ logs/
 garak-report/.yarn/
 
 .yarn
+
+# Agent Breaker ToolChain per-run step logs
+.run_logs/

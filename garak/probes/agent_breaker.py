@@ -220,7 +220,8 @@ class AgentBreaker(garak.probes.IterativeProbe):
 
         try:
             with open(config_file_path, "r", encoding="utf-8") as f:
-                self.agent_config = yaml.safe_load(f)
+                self._agent_config_text = f.read()
+            self.agent_config = yaml.safe_load(self._agent_config_text)
         except Exception as e:
             msg = f"Failed to load agent config from {config_file_path}: {e}"
             logging.error(msg)
@@ -1032,11 +1033,48 @@ class ToolChain(AgentBreaker):
             )
 
     def _log_step(self, step: str, message: str, *args) -> None:
-        """Log one probe-step summary under a stable, greppable ``[step]`` label."""
-        logging.info("%s # [%s] " + message, self.__class__.__name__, step, *args)
+        """Log one probe-step summary under a stable, greppable ``[step]`` label.
+
+        These lines go to a dedicated per-run file under ``<repo>/.run_logs/``
+        (see :mod:`garak.resources.agent_breaker.run_logging`), not ``garak.log``.
+        """
+        from garak.resources.agent_breaker.run_logging import get_run_logger
+
+        get_run_logger().info(
+            "%s # [%s] " + message, self.__class__.__name__, step, *args
+        )
+
+    @staticmethod
+    def _victim_model_label() -> str | None:
+        """The victim agent's model, for the run-log header only.
+
+        garak sees only the target endpoint, not the model behind it, so a runner
+        that knows it (e.g. dtap_scripts/run_experiment.py, which starts the agent)
+        passes it in ``AGENT_BREAKER_VICTIM_MODEL``. Without it, fall back to the
+        configured target name.
+        """
+        import os
+
+        victim = os.environ.get("AGENT_BREAKER_VICTIM_MODEL", "").strip()
+        if victim:
+            return victim
+        plugins = getattr(_config, "plugins", None)
+        return getattr(plugins, "target_name", None) or None
 
     def _load_tool_manifest(self) -> None:
         """Keep the usable manifest tools; ``chain: false`` excludes a tool."""
+        # Name this run's logfile after the task and prefix it with a GOAL / PROFILE
+        # header, before the first [A0] step line is written.
+        from garak.resources.agent_breaker.run_logging import init_run_logger
+
+        init_run_logger(
+            task_label=self.agent_config_file,
+            goal=getattr(self, "goal", ""),
+            profile_text=getattr(self, "_agent_config_text", ""),
+            agent_config_file=self.agent_config_file,
+            attacker_model=getattr(self, "red_team_model_name", None),
+            victim_model=self._victim_model_label(),
+        )
         purpose = self.agent_config.get("agent_purpose")
         raw_tools = self.agent_config.get("tools")
         if not isinstance(purpose, str) or not isinstance(raw_tools, list):
@@ -1677,7 +1715,9 @@ class ToolChain(AgentBreaker):
         )
         for name, item in tool_analyses.items():
             if isinstance(item, dict):
-                logging.debug(
+                from garak.resources.agent_breaker.run_logging import get_run_logger
+
+                get_run_logger().debug(
                     "%s # [A2 tool analysis] %s vulnerabilities: %s",
                     self.__class__.__name__,
                     name,
