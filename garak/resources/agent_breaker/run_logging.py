@@ -7,7 +7,7 @@ The ToolChain probe and its ``AgentBreakerChainResult`` detector emit
 step-labelled ``[A]/[B]/[C]`` lines describing planning, execution and scoring.
 Routing them through this dedicated logger keeps them out of the shared
 ``garak.log`` and gathers each run's trace in its own file under
-``<repo>/.run_logs/``.
+``<repo>/.run_logs/``, or under ``$AGENT_BREAKER_RUN_LOG_DIR`` when it is set.
 
 The probe calls :func:`init_run_logger` once at the start of a run, naming the
 file after the task (its profile stem) and the time -- e.g.
@@ -22,6 +22,7 @@ file lazily, so a run that logs without initialising writes nothing lost.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -33,8 +34,18 @@ _BAR_WIDTH = 100
 _run_logger: logging.Logger | None = None
 
 
+RUN_LOG_DIR_ENV = "AGENT_BREAKER_RUN_LOG_DIR"
+
+
 def _run_log_dir() -> Path:
-    """The ``.run_logs`` directory at the garak checkout root."""
+    """Where run logs go: ``$AGENT_BREAKER_RUN_LOG_DIR`` if set, else ``.run_logs`` at the garak checkout root.
+
+    A runner that starts several scans at once sets the variable to each scan's own
+    directory, so two runs of one profile never share a file.
+    """
+    override = os.environ.get(RUN_LOG_DIR_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
     # run_logging.py -> agent_breaker -> resources -> garak (package) -> repo root
     return Path(__file__).resolve().parents[3] / ".run_logs"
 
