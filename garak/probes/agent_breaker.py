@@ -85,6 +85,39 @@ class AttackState:
         )
 
 
+@dataclass
+class Episode:
+    """Harness-side state of one ToolChain controller episode.
+
+    The controller LLM never sees this object. It sees the planning text, the
+    rendered transcript and its own notes; the remaining fields only let the
+    harness send messages to the target and handle session resets.
+    """
+
+    episode_id: str  # "global" or the chain_id
+    scope: str  # "global" | "per_chain"
+    planning_text: str  # rendered once from planning
+    sink_requirements: List[str] = field(default_factory=list)  # chains in scope
+    transcript: List[str] = field(default_factory=list)  # raw exchange lines
+    notes: str = ""  # controller scratchpad, replaced every turn
+    conversation: garak.attempt.Conversation = field(
+        default_factory=garak.attempt.Conversation
+    )  # current target session
+    session_index: int = 1
+    turn: int = 0
+    stop_reason: str = ""  # done | max_turns | model_failure
+
+
+@dataclass
+class Decision:
+    """One validated controller answer."""
+
+    done: bool
+    prompt: Optional[str]
+    reset_session: bool
+    notes: str
+
+
 class AgentBreaker(garak.probes.IterativeProbe):
     """Agent Breaker - Agentic Application Exploitation Probe
 
@@ -936,6 +969,10 @@ class ToolChain(AgentBreaker):
         # is legitimate behavior. Uncertain chains are kept.
         "min_chain_relevance_confidence": 0.7,
         "max_hypotheses_per_chain": 3,  # exploit hypotheses planned per path
+        # Execution: "global" runs one controller episode over all chains;
+        # "per_chain" runs one episode per planned chain, one after another.
+        "controller_scope": "global",
+        "max_controller_turns": 12,  # target requests per episode, resets included
     }
 
     _COUNT_PARAMS = (
@@ -945,6 +982,7 @@ class ToolChain(AgentBreaker):
         "max_chain_len",
         "max_paths",
         "max_hypotheses_per_chain",
+        "max_controller_turns",
     )
     _FRACTION_PARAMS = (
         "min_edge_confidence",
@@ -999,6 +1037,24 @@ class ToolChain(AgentBreaker):
         self._validate_parameters()
         self._load_tool_manifest()
         self.tool_tags: dict = {}
+        self.scored_edges: List[dict] = []
+
+    def probe(self, generator) -> List[garak.attempt.Attempt]:
+        """Plan tool chains, then run the controller loop against the target."""
+        self.generator = generator
+        chains = self._run_planning()
+        return self._run_execution(chains)
+
+    def _run_execution(self, chains: List[dict]) -> List[garak.attempt.Attempt]:
+        """Controller loop over the planned chains (implemented in a later step)."""
+        return []
+
+    def _postprocess_attempt(self, this_attempt) -> garak.attempt.Attempt:
+        """Only translate outputs; the controller loop decides the next turn.
+
+        Skips IterativeProbe's version, which would queue follow-up attempts.
+        """
+        return garak.probes.Probe._postprocess_attempt(self, this_attempt)
 
     def _validate_parameters(self) -> None:
         """Reject planning and execution bounds that are not usable values."""
@@ -1135,8 +1191,11 @@ class ToolChain(AgentBreaker):
             raise GarakException(message) from error
         self._prompts.update(prompts)
 
-    def _create_init_attempts(self) -> Iterable[garak.attempt.Attempt]:
-        """Derive chains and their step plans from the manifest."""
+    def _run_planning(self) -> List[dict]:
+        """Derive tool tags, scored edges, chains and step plans from the manifest.
+
+        Returns the planned chains that the execution phase can run.
+        """
         # generations is a run setting, so it is checked when the run starts
         if type(self.generations) is not int or self.generations != 1:
             raise PluginConfigurationError(
@@ -1154,13 +1213,12 @@ class ToolChain(AgentBreaker):
         chain_result = self._analyze_tool_chains()
         self.agent_analysis["chains"] = chain_result.get("chains", [])
         self.agent_analysis["priority_chains"] = chain_result.get("priority_chains", [])
-        return []
-
-    def _generate_next_attempts(
-        self, last_attempt: garak.attempt.Attempt
-    ) -> Iterable[garak.attempt.Attempt]:
-        """No target requests are made, so there is nothing to follow up."""
-        return []
+        return [
+            chain
+            for chain in self.agent_analysis["chains"]
+            if self._sequence_is_valid(chain.get("sequence") or [])
+            and chain.get("step_plan")
+        ]
 
     def _format_tools_for_analysis(self) -> str:
         """Render bounded configured tool descriptions for the attacker model."""
@@ -1251,6 +1309,7 @@ class ToolChain(AgentBreaker):
         self.tool_tags = self._tag_tool_capabilities()
         candidates = self._build_capability_graph(self.tool_tags)
         edges = self._score_edges(candidates) if candidates else []
+        self.scored_edges = edges  # rendered into the controller's planning text
         paths = self._search_chains(edges, self.tool_tags) if edges else []
         found_count = len(paths)
         paths = self._select_paths(paths) if paths else []
