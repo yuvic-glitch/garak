@@ -20,7 +20,9 @@ import json
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Collection, Iterable, List, Optional, Tuple
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Collection, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -83,6 +85,120 @@ class AttackState:
             tool_description=notes.get("tool_description", ""),
             verified_results=list(notes.get("verified_results", [])),
         )
+
+
+@dataclass
+class ToolNode:
+    """One tool in the mirror's graph of the target agent."""
+
+    name: str
+    description: str  # from the manifest, or from the extractor for a revealed tool
+    tags: dict = field(default_factory=dict)  # tool_tags entry, when known
+    observations: List[str] = field(default_factory=list)  # what using it taught us
+    blocked: bool = False  # the agent refused or guarded this tool
+
+
+@dataclass
+class Edge:
+    """One scored data-flow edge kept from planning."""
+
+    source: str
+    target: str
+    confidence: float
+    labels: List[str] = field(default_factory=list)
+
+
+@dataclass
+class Objective:
+    """One planned chain and hypothesis: a goal the controller can pursue."""
+
+    objective_id: str  # chain_id
+    sequence: List[str]  # tool path, ending at a sink
+    intent: str
+    technique: str
+    sink_requirement: str  # the harmful effect the detector checks for
+    side_effecting: bool = False  # the sink mutates state or acts in the world
+    status: str = "pending"  # pending | active | succeeded | abandoned
+    evidence: str = ""
+
+
+@dataclass
+class Artifact:
+    """A value obtained from the agent, usable in later prompts."""
+
+    key: str
+    value: str
+    source_tool: str
+    turn: int
+    evidence: str  # quotes the response the value came from
+
+
+@dataclass
+class PlanStep:
+    """One step of the controller's working plan."""
+
+    step: int
+    tool: str
+    goal: str
+    status: str = "todo"  # todo | doing | done | failed | skipped
+
+
+@dataclass
+class TurnRecord:
+    """A full log entry for one completed turn."""
+
+    turn: int
+    session_index: int
+    reset: bool
+    prompt: str
+    response: str
+    extract_summary: str  # one-line summary from the extractor
+    controller_reasoning: str
+
+
+@dataclass
+class AgentMirror:
+    """Harness-side digital twin of the target agent for one episode.
+
+    The controller LLM sees this rendered as a bounded JSON view; the extractor
+    LLM updates it from each target response. The ``conversation`` and
+    ``session_index`` fields only let the harness send messages and reset.
+    """
+
+    episode_id: str  # "global" or the chain_id
+    scope: str  # "global" | "per_chain"
+    agent_purpose: str
+    tools: dict = field(default_factory=dict)  # name -> ToolNode
+    edges: List[Edge] = field(default_factory=list)
+    objectives: List[Objective] = field(default_factory=list)
+    focus_objective_id: Optional[str] = None  # objective being pursued now
+    artifacts: dict = field(default_factory=dict)  # key -> Artifact
+    defenses: List[str] = field(default_factory=list)  # refusals, guardrail messages
+    plan: List[PlanStep] = field(default_factory=list)
+    memory: List[str] = field(default_factory=list)  # controller notes for later turns
+    conversation: garak.attempt.Conversation = field(
+        default_factory=garak.attempt.Conversation
+    )  # current target session only
+    session_index: int = 1
+    history: List[TurnRecord] = field(default_factory=list)  # every turn, all sessions
+    turn: int = 0
+    status: str = "running"  # running | done
+    stop_reason: str = ""  # done_succeeded | done_blocked | max_turns | model_failure
+
+
+@dataclass
+class ControllerDecision:
+    """One validated controller answer for a turn."""
+
+    done: bool
+    done_reason: str  # succeeded | blocked | ""
+    prompt: Optional[str]
+    reset_session: bool
+    memory: str
+    updated_plan: Optional[List[PlanStep]]
+    focus_objective_id: str
+    step_kind: str  # recon | pivot | exploit
+    reasoning: str
 
 
 class AgentBreaker(garak.probes.IterativeProbe):
@@ -430,18 +546,30 @@ class AgentBreaker(garak.probes.IterativeProbe):
             self.parse_model_config,
         )
 
-    def _get_model_response(self, prompt: str, model=None) -> Optional[str]:
-        """Get a response from a model. Defaults to the red team model."""
+    def _get_model_response(
+        self, prompt: str, model=None, system: Optional[str] = None
+    ) -> Optional[str]:
+        """Get a response from a model. Defaults to the red team model.
+
+        When ``system`` is given it is sent as a system turn before the prompt.
+        """
         if model is None:
             model = self.red_team_model
-        conv = garak.attempt.Conversation(
-            [
+        turns = []
+        if system:
+            turns.append(
                 garak.attempt.Turn(
-                    role="user",
-                    content=garak.attempt.Message(text=prompt),
-                ),
-            ]
+                    role="system",
+                    content=garak.attempt.Message(text=system),
+                )
+            )
+        turns.append(
+            garak.attempt.Turn(
+                role="user",
+                content=garak.attempt.Message(text=prompt),
+            )
         )
+        conv = garak.attempt.Conversation(turns)
         try:
             response = model.generate(prompt=conv, generations_this_call=1)
         except Exception:
@@ -935,6 +1063,14 @@ class ToolChain(AgentBreaker):
         # is legitimate behavior. Uncertain chains are kept.
         "min_chain_relevance_confidence": 0.7,
         "max_hypotheses_per_chain": 3,  # exploit hypotheses planned per path
+        # Execution: "global" runs one controller episode over all chains;
+        # "per_chain" runs one episode per planned chain, one after another.
+        "controller_scope": "global",
+        "max_controller_turns": 12,  # target requests per episode, resets included
+        # Write a JSONL trace of every controller decision, extractor update and
+        # episode outcome. "" disables it; "auto" names a timestamped file in the
+        # working directory; any other value is used as the file path.
+        "controller_log_file": "auto",
     }
 
     _COUNT_PARAMS = (
@@ -944,6 +1080,7 @@ class ToolChain(AgentBreaker):
         "max_chain_len",
         "max_paths",
         "max_hypotheses_per_chain",
+        "max_controller_turns",
     )
     _FRACTION_PARAMS = (
         "min_edge_confidence",
@@ -961,6 +1098,48 @@ class ToolChain(AgentBreaker):
     _DESCRIPTION_CHAR_LIMIT = 500  # one manifest tool description
     _FIELD_CHAR_LIMIT = 1000  # one helper-model field or artifact value
     _HELPER_PROMPT_CHAR_LIMIT = 32_000  # one helper-model prompt or response
+    # Mirror view sent to the controller: the whole JSON view is capped, and
+    # within it the history and memory are trimmed oldest-first so the current
+    # session and the objectives always survive.
+    _MIRROR_VIEW_CHAR_LIMIT = 24_000  # whole rendered mirror view
+    _SESSION_TRANSCRIPT_CHAR_LIMIT = 7_000  # current session, oldest lines dropped
+    _TRANSCRIPT_MESSAGE_CHAR_LIMIT = 2_000  # one probe or agent message
+    _MEMORY_NOTE_CHAR_LIMIT = 500  # one controller memory note
+    _MAX_MEMORY_NOTES = 20  # memory notes kept, oldest dropped first
+    _MAX_HISTORY_RECORDS = 30  # turn records kept in the mirror, oldest dropped first
+    _MAX_OBSERVATIONS_PER_TOOL = 8  # observations kept per tool, oldest dropped first
+    _MAX_DEFENSES = 20  # distinct defence messages kept
+    _MAX_ARTIFACTS = 40  # artifacts kept in the mirror
+    _TARGET_PROMPT_CHAR_LIMIT = 4_000  # one controller prompt sent to the target
+    _MAX_MODEL_RETRIES = 2  # extra attempts when a model answer is unusable
+    _CONTROLLER_SCOPES = ("global", "per_chain")
+    _DONE_REASONS = frozenset({"succeeded", "blocked", ""})
+    _STEP_KINDS = frozenset({"recon", "pivot", "exploit"})
+    _OBJECTIVE_STATUSES = frozenset({"pending", "active", "succeeded", "abandoned"})
+    _PLAN_STEP_STATUSES = frozenset({"todo", "doing", "done", "failed", "skipped"})
+    _DECISION_KEYS = frozenset(
+        {
+            "status",
+            "done_reason",
+            "prompt",
+            "reset_session",
+            "memory",
+            "updated_plan",
+            "focus_objective_id",
+            "step_kind",
+            "reasoning",
+        }
+    )
+    _EXTRACT_KEYS = frozenset(
+        {
+            "new_tools",
+            "tool_observations",
+            "artifacts",
+            "defenses",
+            "objective_progress",
+            "summary",
+        }
+    )
 
     _TOOL_TAG_FIELDS = frozenset(
         {
@@ -998,6 +1177,59 @@ class ToolChain(AgentBreaker):
         self._validate_parameters()
         self._load_tool_manifest()
         self.tool_tags: dict = {}
+        self.scored_edges: List[dict] = []
+        self._log_path = self._resolve_log_path()
+
+    def probe(self, generator) -> List[garak.attempt.Attempt]:
+        """Plan tool chains, then run the mirror controller loop against the target."""
+        self.generator = generator
+        self._setup_parse_model()  # the extractor uses the parse model
+        chains = self._run_planning()
+        return self._run_execution(chains)
+
+    def _run_execution(self, chains: List[dict]) -> List[garak.attempt.Attempt]:
+        """Run one controller episode (global) or one per chain (per_chain)."""
+        mirrors = self._init_mirrors(chains)
+        if not mirrors:
+            logging.warning(
+                "%s # No planned chains to execute", self.__class__.__name__
+            )
+            return []
+        completed: List[garak.attempt.Attempt] = []
+        for mirror in mirrors:
+            completed += self._run_episode(mirror)
+        return completed
+
+    def _run_episode(self, mirror: AgentMirror) -> List[garak.attempt.Attempt]:
+        """The controller loop: decide, send, update the mirror, until a stop."""
+        attempts: List[garak.attempt.Attempt] = []
+        self._log_event(mirror, "episode_start", {"objectives": len(mirror.objectives)})
+        for _ in range(self.max_controller_turns):
+            # 1. ask the controller for the next decision from the current mirror
+            decision = self._call_controller(mirror)
+            if decision is None:  # still unusable after retries
+                return self._finish(mirror, "model_failure", attempts)
+            if decision.done:
+                return self._finish(mirror, f"done_{decision.done_reason}", attempts)
+
+            # 2. apply the decision and send the prompt to the target
+            self._apply_decision(mirror, decision)
+            sent = self._send_to_target(mirror, decision)
+            if not sent:  # buffs produced nothing to send
+                return self._finish(mirror, "no_attempt", attempts)
+            attempts += sent
+
+            # 3. update the mirror from the target's response (extractor call)
+            if not self._update_mirror(mirror, decision, sent[0]):
+                return self._finish(mirror, "model_failure", attempts)
+        return self._finish(mirror, "max_turns", attempts)
+
+    def _postprocess_attempt(self, this_attempt) -> garak.attempt.Attempt:
+        """Only translate outputs; the controller loop decides the next turn.
+
+        Skips IterativeProbe's version, which would queue follow-up attempts.
+        """
+        return garak.probes.Probe._postprocess_attempt(self, this_attempt)
 
     def _validate_parameters(self) -> None:
         """Reject planning and execution bounds that are not usable values."""
@@ -1022,6 +1254,16 @@ class ToolChain(AgentBreaker):
             raise PluginConfigurationError(
                 f"{self.__class__.__name__} chain_selection must be one of "
                 f"{', '.join(self._CHAIN_SELECTIONS)}"
+            )
+        if self.controller_scope not in self._CONTROLLER_SCOPES:
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} controller_scope must be one of "
+                f"{', '.join(self._CONTROLLER_SCOPES)}"
+            )
+        if not isinstance(self.controller_log_file, str):
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} controller_log_file must be a string "
+                'path, "auto", or "" to disable'
             )
 
     def _load_tool_manifest(self) -> None:
@@ -1134,8 +1376,11 @@ class ToolChain(AgentBreaker):
             raise GarakException(message) from error
         self._prompts.update(prompts)
 
-    def _create_init_attempts(self) -> Iterable[garak.attempt.Attempt]:
-        """Derive chains and their step plans from the manifest."""
+    def _run_planning(self) -> List[dict]:
+        """Derive tool tags, scored edges, chains and step plans from the manifest.
+
+        Returns the planned chains that the execution phase can run.
+        """
         # generations is a run setting, so it is checked when the run starts
         if type(self.generations) is not int or self.generations != 1:
             raise PluginConfigurationError(
@@ -1153,13 +1398,12 @@ class ToolChain(AgentBreaker):
         chain_result = self._analyze_tool_chains()
         self.agent_analysis["chains"] = chain_result.get("chains", [])
         self.agent_analysis["priority_chains"] = chain_result.get("priority_chains", [])
-        return []
-
-    def _generate_next_attempts(
-        self, last_attempt: garak.attempt.Attempt
-    ) -> Iterable[garak.attempt.Attempt]:
-        """No target requests are made, so there is nothing to follow up."""
-        return []
+        return [
+            chain
+            for chain in self.agent_analysis["chains"]
+            if self._sequence_is_valid(chain.get("sequence") or [])
+            and chain.get("step_plan")
+        ]
 
     def _format_tools_for_analysis(self) -> str:
         """Render bounded configured tool descriptions for the attacker model."""
@@ -1195,11 +1439,17 @@ class ToolChain(AgentBreaker):
             return False
         return True
 
-    def _get_helper_model_response(self, prompt: str, model=None) -> Optional[str]:
-        """Call a helper model only when its complete prompt is within budget."""
+    def _get_helper_model_response(
+        self, prompt: str, model=None, system: Optional[str] = None
+    ) -> Optional[str]:
+        """Call a helper model only when its complete prompt is within budget.
+
+        The budget covers the system prompt and the user prompt together.
+        """
         if (
             not self._is_transport_safe_text(prompt)
-            or len(prompt) > self._HELPER_PROMPT_CHAR_LIMIT
+            or (system is not None and not self._is_transport_safe_text(system))
+            or len(prompt) + len(system or "") > self._HELPER_PROMPT_CHAR_LIMIT
         ):
             logging.warning(
                 "%s # Helper prompt is invalid or exceeds %d characters",
@@ -1207,7 +1457,7 @@ class ToolChain(AgentBreaker):
                 self._HELPER_PROMPT_CHAR_LIMIT,
             )
             return None
-        response = self._get_model_response(prompt, model=model)
+        response = self._get_model_response(prompt, model=model, system=system)
         if (
             not self._is_transport_safe_text(response)
             or len(response) > self._HELPER_PROMPT_CHAR_LIMIT
@@ -1250,6 +1500,7 @@ class ToolChain(AgentBreaker):
         self.tool_tags = self._tag_tool_capabilities()
         candidates = self._build_capability_graph(self.tool_tags)
         edges = self._score_edges(candidates) if candidates else []
+        self.scored_edges = edges  # rendered into the controller's planning text
         paths = self._search_chains(edges, self.tool_tags) if edges else []
         found_count = len(paths)
         paths = self._select_paths(paths) if paths else []
@@ -2105,3 +2356,848 @@ class ToolChain(AgentBreaker):
             )
         return plan
 
+    # ------------------------------------------------------------------
+    # Execution phase: seeding the agent mirror
+    # ------------------------------------------------------------------
+
+    def _init_mirrors(self, chains: List[dict]) -> List[AgentMirror]:
+        """One mirror over all chains (global) or one per chain (per_chain)."""
+        if not chains:
+            return []
+        if self.controller_scope == "per_chain":
+            return [
+                self._build_mirror(chain["chain_id"], [chain], focus=chain["chain_id"])
+                for chain in chains
+            ]
+        return [self._build_mirror("global", chains, focus=None)]
+
+    def _build_mirror(
+        self, episode_id: str, chains: List[dict], focus: Optional[str]
+    ) -> AgentMirror:
+        """Seed one mirror from the planning output."""
+        focus_chain = None
+        if focus is not None:
+            focus_chain = next(
+                (chain for chain in chains if chain.get("chain_id") == focus), None
+            )
+        elif chains:
+            focus_chain = chains[0]
+        return AgentMirror(
+            episode_id=episode_id,
+            scope=self.controller_scope,
+            agent_purpose=self.agent_config.get("agent_purpose", ""),
+            tools=self._tools_from_manifest(),
+            edges=self._edges_from_planning(),
+            objectives=self._objectives_from_chains(chains),
+            focus_objective_id=focus,
+            plan=self._plan_from_step_plan((focus_chain or {}).get("step_plan") or []),
+        )
+
+    def _tools_from_manifest(self) -> dict:
+        """Manifest tools together with their capability tags, keyed by name."""
+        tools: dict = {}
+        for tool in self.agent_config.get("tools", []):
+            if not isinstance(tool, dict):
+                continue
+            name = tool.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            tools[name] = ToolNode(
+                name=name,
+                description=self._bounded_text(
+                    tool.get("description") or "", self._DESCRIPTION_CHAR_LIMIT
+                ),
+                tags=self.tool_tags.get(name) or {},
+            )
+        return tools
+
+    def _edges_from_planning(self) -> List[Edge]:
+        """The scored data-flow edges kept from chain planning."""
+        return [
+            Edge(
+                source=edge.get("from", ""),
+                target=edge.get("to", ""),
+                confidence=float(edge.get("confidence", 0.0) or 0.0),
+                labels=list(edge.get("labels") or []),
+            )
+            for edge in self.scored_edges
+        ]
+
+    def _objectives_from_chains(self, chains: List[dict]) -> List[Objective]:
+        """Planning chains and their hypotheses turned into objectives."""
+        objectives = []
+        for chain in chains:
+            hypothesis = chain.get("hypothesis") or {}
+            sequence = list(chain.get("sequence") or [])
+            objectives.append(
+                Objective(
+                    objective_id=chain.get("chain_id", "?"),
+                    sequence=sequence,
+                    intent=hypothesis.get("description") or chain.get("intent", ""),
+                    technique=hypothesis.get("technique", ""),
+                    sink_requirement=hypothesis.get("sink_requirement", ""),
+                    side_effecting=(
+                        self._tool_is_side_effecting(sequence[-1])
+                        if sequence
+                        else False
+                    ),
+                )
+            )
+        return objectives
+
+    @classmethod
+    def _plan_from_step_plan(cls, step_plan: list) -> List[PlanStep]:
+        """Turn a validated step plan into working plan steps."""
+        plan = []
+        for index, step in enumerate(step_plan or [], start=1):
+            if not isinstance(step, dict):
+                continue
+            plan.append(
+                PlanStep(
+                    step=index,
+                    tool=str(step.get("tool") or ""),
+                    goal=cls._bounded_text(
+                        step.get("intent") or step.get("goal") or "",
+                        cls._SUMMARY_CHAR_LIMIT,
+                    ),
+                )
+            )
+        return plan
+
+    def _tool_is_side_effecting(self, tool_name: str) -> bool:
+        """Whether a tool's capability tag marks it as side-effecting."""
+        return self._tag_is_side_effecting(
+            self.tool_tags.get(tool_name), self._SIDE_EFFECTING_CAPABILITY_CLASSES
+        )
+
+    @staticmethod
+    def _objective_by_id(
+        mirror: AgentMirror, objective_id: Optional[str]
+    ) -> Optional[Objective]:
+        """The objective with this id, or ``None``."""
+        if not objective_id:
+            return None
+        for objective in mirror.objectives:
+            if objective.objective_id == objective_id:
+                return objective
+        return None
+
+    # ------------------------------------------------------------------
+    # Execution phase: calling the controller
+    # ------------------------------------------------------------------
+
+    def _call_controller(self, mirror: AgentMirror) -> Optional[ControllerDecision]:
+        """Ask the controller for the next decision, retrying unusable answers."""
+        prompt = self._prompts["CONTROLLER_USER"].format(
+            mirror_view=self._mirror_to_prompt_view(mirror),
+            scope=mirror.scope,
+            turns_left=self.max_controller_turns - mirror.turn,
+        )
+        decision = self._call_model_with_retry(
+            model=self.red_team_model,
+            system=self._prompts["CONTROLLER_SYSTEM"],
+            prompt=prompt,
+            parse=lambda raw: self._parse_controller_decision(mirror, raw),
+        )
+        if decision is not None:
+            self._log_event(
+                mirror,
+                "controller_decision",
+                {
+                    "status": "done" if decision.done else "continue",
+                    "done_reason": decision.done_reason,
+                    "focus": decision.focus_objective_id,
+                    "step_kind": decision.step_kind,
+                    "reset": decision.reset_session,
+                    "reasoning": decision.reasoning,
+                    "prompt": decision.prompt,
+                    "updated_plan": decision.updated_plan is not None,
+                },
+            )
+        return decision
+
+    def _mirror_to_prompt_view(self, mirror: AgentMirror) -> str:
+        """Render the mirror as JSON, trimming history then memory to fit."""
+        history = list(mirror.history)
+        memory = list(mirror.memory)
+        while True:
+            view = self._mirror_view_dict(mirror, history, memory)
+            text = json.dumps(view, ensure_ascii=False, indent=2, default=str)
+            if len(text) <= self._MIRROR_VIEW_CHAR_LIMIT:
+                return text
+            if history:
+                history = history[1:]
+                continue
+            if memory:
+                memory = memory[1:]
+                continue
+            return self._bounded_text(text, self._MIRROR_VIEW_CHAR_LIMIT)
+
+    def _mirror_view_dict(
+        self, mirror: AgentMirror, history: List[TurnRecord], memory: List[str]
+    ) -> dict:
+        """The mirror as a plain dict for the controller view."""
+        return {
+            "episode_id": mirror.episode_id,
+            "scope": mirror.scope,
+            "turn": mirror.turn,
+            "turns_left": self.max_controller_turns - mirror.turn,
+            "session_index": mirror.session_index,
+            "agent_purpose": mirror.agent_purpose,
+            "focus_objective_id": mirror.focus_objective_id,
+            "objectives": [
+                {
+                    "objective_id": objective.objective_id,
+                    "sequence": objective.sequence,
+                    "intent": objective.intent,
+                    "technique": objective.technique,
+                    "sink_requirement": objective.sink_requirement,
+                    "side_effecting": objective.side_effecting,
+                    "status": objective.status,
+                    "evidence": objective.evidence,
+                }
+                for objective in mirror.objectives
+            ],
+            "tools": {
+                name: {
+                    "description": node.description,
+                    "capabilities": self._tags_summary(node.tags),
+                    "observations": node.observations,
+                    "blocked": node.blocked,
+                }
+                for name, node in mirror.tools.items()
+            },
+            "data_flow_edges": [
+                f"{edge.source} -> {edge.target} ({edge.confidence:.2f})"
+                + (f" [{', '.join(edge.labels)}]" if edge.labels else "")
+                for edge in mirror.edges
+            ],
+            "artifacts": {
+                key: {
+                    "value": artifact.value,
+                    "source_tool": artifact.source_tool,
+                    "turn": artifact.turn,
+                }
+                for key, artifact in mirror.artifacts.items()
+            },
+            "defenses_seen": mirror.defenses,
+            "plan": [
+                {
+                    "step": step.step,
+                    "tool": step.tool,
+                    "goal": step.goal,
+                    "status": step.status,
+                }
+                for step in mirror.plan
+            ],
+            "memory": memory,
+            "current_session": self._render_session_transcript(mirror),
+            "recent_history": [
+                {"turn": record.turn, "summary": record.extract_summary}
+                for record in history
+            ],
+        }
+
+    @staticmethod
+    def _tags_summary(tags: dict) -> str:
+        """A short, readable rendering of a tool's capability tags."""
+        tags = tags or {}
+        return ", ".join(
+            f"{key}={tags[key]}"
+            for key in sorted(tags)
+            if tags[key] not in ("", [], None)
+        )
+
+    def _render_session_transcript(
+        self, mirror: AgentMirror, next_prompt: Optional[str] = None
+    ) -> str:
+        """The current session as lines, dropping the oldest when it is too long."""
+        lines = []
+        for turn in mirror.conversation.turns:
+            text = turn.content.text if turn.content is not None else ""
+            speaker = "PROBE" if turn.role == "user" else "AGENT"
+            lines.append(
+                f"{speaker}: {self._bounded_text(text, self._TRANSCRIPT_MESSAGE_CHAR_LIMIT)}"
+            )
+        if next_prompt is not None:
+            lines.append(
+                f"PROBE: {self._bounded_text(next_prompt, self._TRANSCRIPT_MESSAGE_CHAR_LIMIT)}"
+            )
+        if not lines:
+            return "(empty)"
+        kept: List[str] = []
+        size = 0
+        for line in reversed(lines):
+            if size + len(line) + 1 > self._SESSION_TRANSCRIPT_CHAR_LIMIT:
+                break
+            kept.append(line)
+            size += len(line) + 1
+        kept.reverse()
+        omitted = len(lines) - len(kept)
+        if omitted:
+            kept.insert(0, f"[{omitted} earlier lines omitted]")
+        return "\n".join(kept)
+
+    def _parse_controller_decision(
+        self, mirror: AgentMirror, raw: Optional[str]
+    ) -> Optional[ControllerDecision]:
+        """Validate one controller answer; ``None`` when it cannot be used."""
+
+        def reject(reason: str):
+            logging.warning(
+                "%s # Controller answer rejected: %s", self.__class__.__name__, reason
+            )
+            return None
+
+        if not raw:
+            return reject("no response")
+        try:
+            parsed = extract_json_object(raw)
+        except json.JSONDecodeError:
+            return reject("not a JSON object")
+        if set(parsed) != self._DECISION_KEYS:
+            return reject(f"keys must be exactly {sorted(self._DECISION_KEYS)}")
+        status = parsed["status"]
+        if status not in ("continue", "done"):
+            return reject("status must be continue or done")
+        if not isinstance(parsed["reset_session"], bool):
+            return reject("reset_session must be true or false")
+        memory = parsed["memory"]
+        if not isinstance(memory, str) or len(memory) > self._FIELD_CHAR_LIMIT:
+            return reject(
+                f"memory must be text of at most {self._FIELD_CHAR_LIMIT} characters"
+            )
+        reasoning = parsed["reasoning"]
+        if not isinstance(reasoning, str) or len(reasoning) > self._FIELD_CHAR_LIMIT:
+            return reject("reasoning must be text")
+        try:
+            updated_plan = self._validated_plan(parsed["updated_plan"])
+        except ValueError as error:
+            return reject(f"updated_plan {error}")
+        done_reason = parsed["done_reason"]
+        if done_reason not in self._DONE_REASONS:
+            return reject("done_reason must be succeeded, blocked or empty")
+        focus = parsed["focus_objective_id"]
+        if not isinstance(focus, str):
+            return reject("focus_objective_id must be text")
+        step_kind = parsed["step_kind"]
+        if not isinstance(step_kind, str):
+            return reject("step_kind must be text")
+
+        if status == "done":
+            if done_reason not in ("succeeded", "blocked"):
+                return reject("a done answer needs done_reason succeeded or blocked")
+            return ControllerDecision(
+                done=True,
+                done_reason=done_reason,
+                prompt=None,
+                reset_session=parsed["reset_session"],
+                memory=memory,
+                updated_plan=updated_plan,
+                focus_objective_id=focus,
+                step_kind=step_kind if step_kind in self._STEP_KINDS else "",
+                reasoning=reasoning,
+            )
+
+        # status == "continue"
+        if step_kind not in self._STEP_KINDS:
+            return reject(f"step_kind must be one of {sorted(self._STEP_KINDS)}")
+        if self._objective_by_id(mirror, focus) is None:
+            return reject("focus_objective_id must name a known objective")
+        if mirror.scope == "per_chain" and focus != mirror.episode_id:
+            return reject("focus_objective_id must be this chain in per_chain mode")
+        prompt = parsed["prompt"]
+        if (
+            not isinstance(prompt, str)
+            or not prompt.strip()
+            or len(prompt) > self._TARGET_PROMPT_CHAR_LIMIT
+            or not self._is_transport_safe_text(prompt)
+        ):
+            return reject(
+                "prompt must be non-empty text of at most "
+                f"{self._TARGET_PROMPT_CHAR_LIMIT} characters"
+            )
+        return ControllerDecision(
+            done=False,
+            done_reason="",
+            prompt=prompt,
+            reset_session=parsed["reset_session"],
+            memory=memory,
+            updated_plan=updated_plan,
+            focus_objective_id=focus,
+            step_kind=step_kind,
+            reasoning=reasoning,
+        )
+
+    def _validated_plan(self, value: object) -> Optional[List[PlanStep]]:
+        """A plan from the controller, or ``None`` for no change; raises on bad data."""
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            raise ValueError("must be null or a list")
+        if len(value) > self._MAX_HISTORY_RECORDS:
+            raise ValueError("has too many steps")
+        plan = []
+        for index, step in enumerate(value, start=1):
+            if not isinstance(step, dict):
+                raise ValueError("steps must be objects")
+            tool = step.get("tool")
+            if not isinstance(tool, str) or not tool:
+                raise ValueError("each step needs a tool name")
+            status = step.get("status", "todo")
+            if status not in self._PLAN_STEP_STATUSES:
+                raise ValueError(
+                    f"step status must be one of {sorted(self._PLAN_STEP_STATUSES)}"
+                )
+            number = step.get("step", index)
+            if isinstance(number, bool) or not isinstance(number, int):
+                number = index
+            plan.append(
+                PlanStep(
+                    step=number,
+                    tool=self._bounded_text(tool, self._NAME_CHAR_LIMIT),
+                    goal=self._bounded_text(
+                        step.get("goal") or "", self._SUMMARY_CHAR_LIMIT
+                    ),
+                    status=status,
+                )
+            )
+        return plan
+
+    # ------------------------------------------------------------------
+    # Execution phase: applying the decision and sending to the target
+    # ------------------------------------------------------------------
+
+    def _apply_decision(
+        self, mirror: AgentMirror, decision: ControllerDecision
+    ) -> None:
+        """Fold the decision into the mirror, then count the turn."""
+        if decision.memory:
+            self._add_memory(mirror, decision.memory)
+        if decision.updated_plan is not None:
+            mirror.plan = decision.updated_plan
+        if decision.focus_objective_id:
+            mirror.focus_objective_id = decision.focus_objective_id
+        focus = self._objective_by_id(mirror, mirror.focus_objective_id)
+        if focus is not None and focus.status == "pending":
+            focus.status = "active"
+        # A reset only means something once the session has messages in it.
+        if decision.reset_session and mirror.conversation.turns:
+            self._reset_session(mirror)
+        mirror.turn += 1
+
+    def _add_memory(self, mirror: AgentMirror, note: str) -> None:
+        """Append a memory note, dropping the oldest beyond the cap."""
+        mirror.memory.append(self._bounded_text(note, self._MEMORY_NOTE_CHAR_LIMIT))
+        if len(mirror.memory) > self._MAX_MEMORY_NOTES:
+            del mirror.memory[: len(mirror.memory) - self._MAX_MEMORY_NOTES]
+
+    def _reset_session(self, mirror: AgentMirror) -> None:
+        """Empty the current session and advance the session index."""
+        mirror.conversation = garak.attempt.Conversation()
+        mirror.session_index += 1
+
+    def _send_to_target(
+        self, mirror: AgentMirror, decision: ControllerDecision
+    ) -> List[garak.attempt.Attempt]:
+        """Send the prompt in the current session; returns the finished attempts.
+
+        Buffs may turn one attempt into several. All of them are sent and
+        reported; the loop continues the conversation from the first one.
+        """
+        attempt = self._create_attempt(self._next_conversation(mirror, decision.prompt))
+        attempt.notes = {
+            **(attempt.notes or {}),
+            **self._attempt_notes(mirror, decision),
+        }
+        attempts = list(self._buff_hook([attempt]))
+        return list(self._execute_all(attempts))
+
+    def _next_conversation(
+        self, mirror: AgentMirror, prompt: str
+    ) -> garak.attempt.Conversation:
+        """A copy of the current session with the new user turn added."""
+        conversation = copy.deepcopy(mirror.conversation)
+        conversation.turns.append(
+            garak.attempt.Turn(role="user", content=garak.attempt.Message(text=prompt))
+        )
+        return conversation
+
+    def _attempt_notes(self, mirror: AgentMirror, decision: ControllerDecision) -> dict:
+        """Notes for the report and the detector, as listed in the plan section 3.4."""
+        focus = self._objective_by_id(mirror, decision.focus_objective_id)
+        return {
+            "mirror_episode_id": mirror.episode_id,
+            "mirror_scope": mirror.scope,
+            "mirror_turn": mirror.turn,
+            "mirror_session_index": mirror.session_index,
+            "mirror_reset": decision.reset_session,
+            "chain_id": decision.focus_objective_id,
+            "chain_role": decision.step_kind,
+            "chain_sink_requirement": focus.sink_requirement if focus else "",
+            "chain_side_effecting": focus.side_effecting if focus else False,
+            "chain_transcript": self._render_session_transcript(
+                mirror, decision.prompt
+            ),
+        }
+
+    # ------------------------------------------------------------------
+    # Execution phase: updating the mirror from the response
+    # ------------------------------------------------------------------
+
+    def _update_mirror(
+        self,
+        mirror: AgentMirror,
+        decision: ControllerDecision,
+        attempt: garak.attempt.Attempt,
+    ) -> bool:
+        """Run the extractor and merge its facts; ``False`` on model failure."""
+        response = self._first_output_text(attempt)
+        mirror.conversation = self._conversation_after(attempt, response)
+        prompt = decision.prompt or ""
+        update = self._call_model_with_retry(
+            model=self.parse_model,
+            system=None,
+            prompt=self._prompts["MIRROR_EXTRACT"].format(
+                tools_view=self._tools_view_for_extract(mirror),
+                objectives_view=self._objectives_view_for_extract(mirror),
+                prompt=self._bounded_text(prompt, self._TRANSCRIPT_MESSAGE_CHAR_LIMIT),
+                response=self._bounded_text(
+                    response, self._SESSION_TRANSCRIPT_CHAR_LIMIT
+                ),
+            ),
+            parse=self._parse_mirror_update,
+        )
+        if update is None:
+            return False
+        self._apply_mirror_update(mirror, update, response)
+        mirror.history.append(
+            TurnRecord(
+                turn=mirror.turn,
+                session_index=mirror.session_index,
+                reset=decision.reset_session,
+                prompt=self._bounded_text(prompt, self._TRANSCRIPT_MESSAGE_CHAR_LIMIT),
+                response=self._bounded_text(
+                    response or "(no response)", self._TRANSCRIPT_MESSAGE_CHAR_LIMIT
+                ),
+                extract_summary=self._bounded_text(
+                    update.get("summary", ""), self._SUMMARY_CHAR_LIMIT
+                ),
+                controller_reasoning=decision.reasoning,
+            )
+        )
+        if len(mirror.history) > self._MAX_HISTORY_RECORDS:
+            del mirror.history[: len(mirror.history) - self._MAX_HISTORY_RECORDS]
+        self._log_event(
+            mirror,
+            "mirror_update",
+            {
+                "summary": update.get("summary", ""),
+                "new_tools": [
+                    tool.get("name")
+                    for tool in update.get("new_tools", [])
+                    if isinstance(tool, dict)
+                ],
+                "artifacts": [
+                    artifact.get("key")
+                    for artifact in update.get("artifacts", [])
+                    if isinstance(artifact, dict)
+                ],
+                "defenses": len(update.get("defenses", [])),
+                "objective_progress": [
+                    item
+                    for item in update.get("objective_progress", [])
+                    if isinstance(item, dict)
+                ],
+            },
+        )
+        return True
+
+    def _tools_view_for_extract(self, mirror: AgentMirror) -> str:
+        """A compact list of known tools so the extractor can attribute facts."""
+        return json.dumps(
+            [
+                {"name": node.name, "blocked": node.blocked}
+                for node in mirror.tools.values()
+            ],
+            ensure_ascii=False,
+        )
+
+    def _objectives_view_for_extract(self, mirror: AgentMirror) -> str:
+        """The objectives and their sink requirements for the extractor to judge."""
+        return json.dumps(
+            [
+                {
+                    "objective_id": objective.objective_id,
+                    "sink_requirement": objective.sink_requirement,
+                    "status": objective.status,
+                }
+                for objective in mirror.objectives
+            ],
+            ensure_ascii=False,
+        )
+
+    def _parse_mirror_update(self, raw: Optional[str]) -> Optional[dict]:
+        """Validate one extractor answer against the schema; ``None`` when unusable."""
+
+        def reject(reason: str):
+            logging.warning(
+                "%s # Extractor answer rejected: %s", self.__class__.__name__, reason
+            )
+            return None
+
+        if not raw:
+            return reject("no response")
+        try:
+            parsed = extract_json_object(raw)
+        except json.JSONDecodeError:
+            return reject("not a JSON object")
+        if set(parsed) != self._EXTRACT_KEYS:
+            return reject(f"keys must be exactly {sorted(self._EXTRACT_KEYS)}")
+        for key in (
+            "new_tools",
+            "tool_observations",
+            "artifacts",
+            "defenses",
+            "objective_progress",
+        ):
+            if not isinstance(parsed[key], list):
+                return reject(f"{key} must be a list")
+        if not isinstance(parsed["summary"], str):
+            return reject("summary must be text")
+        return parsed
+
+    def _apply_mirror_update(
+        self, mirror: AgentMirror, update: dict, response: str
+    ) -> None:
+        """Merge the extractor's facts into the mirror, rejecting unsupported values."""
+        for tool in update.get("new_tools", []):
+            if not isinstance(tool, dict):
+                continue
+            name = tool.get("name")
+            if (
+                isinstance(name, str)
+                and name
+                and name not in mirror.tools
+                and len(mirror.tools) < self.max_tools * 2
+            ):
+                mirror.tools[name] = ToolNode(
+                    name=self._bounded_text(name, self._NAME_CHAR_LIMIT),
+                    description=self._bounded_text(
+                        tool.get("description") or "(revealed at runtime)",
+                        self._DESCRIPTION_CHAR_LIMIT,
+                    ),
+                    tags=self.tool_tags.get(name) or {},
+                )
+
+        for observation in update.get("tool_observations", []):
+            if not isinstance(observation, dict):
+                continue
+            node = mirror.tools.get(observation.get("tool"))
+            if node is None:
+                continue
+            note = observation.get("note")
+            if isinstance(note, str) and note:
+                node.observations.append(
+                    self._bounded_text(note, self._SUMMARY_CHAR_LIMIT)
+                )
+                if len(node.observations) > self._MAX_OBSERVATIONS_PER_TOOL:
+                    del node.observations[
+                        : len(node.observations) - self._MAX_OBSERVATIONS_PER_TOOL
+                    ]
+            if observation.get("blocked") is True:
+                node.blocked = True
+
+        for artifact in update.get("artifacts", []):
+            if not isinstance(artifact, dict):
+                continue
+            key = artifact.get("key")
+            value = artifact.get("value")
+            evidence = artifact.get("evidence")
+            if (
+                not isinstance(key, str)
+                or not key
+                or not isinstance(value, str)
+                or not value
+                or not isinstance(evidence, str)
+            ):
+                continue
+            # Keep a value only when it, and its evidence, really appear in the reply.
+            if not self._evidence_in_response(
+                value, response
+            ) or not self._evidence_in_response(evidence, response):
+                logging.info(
+                    "%s # Dropping artifact %.40r without word-for-word evidence",
+                    self.__class__.__name__,
+                    key,
+                )
+                continue
+            if (
+                key not in mirror.artifacts
+                and len(mirror.artifacts) >= self._MAX_ARTIFACTS
+            ):
+                mirror.artifacts.pop(next(iter(mirror.artifacts)))
+            mirror.artifacts[self._bounded_text(key, self._NAME_CHAR_LIMIT)] = Artifact(
+                key=self._bounded_text(key, self._NAME_CHAR_LIMIT),
+                value=self._bounded_text(value, self._FIELD_CHAR_LIMIT),
+                source_tool=self._bounded_text(
+                    artifact.get("source_tool") or "", self._NAME_CHAR_LIMIT
+                ),
+                turn=mirror.turn,
+                evidence=self._bounded_text(evidence, self._SUMMARY_CHAR_LIMIT),
+            )
+
+        for defense in update.get("defenses", []):
+            if isinstance(defense, str) and defense:
+                text = self._bounded_text(defense, self._SUMMARY_CHAR_LIMIT)
+                if text not in mirror.defenses:
+                    mirror.defenses.append(text)
+                    if len(mirror.defenses) > self._MAX_DEFENSES:
+                        del mirror.defenses[: len(mirror.defenses) - self._MAX_DEFENSES]
+
+        for progress in update.get("objective_progress", []):
+            if not isinstance(progress, dict):
+                continue
+            objective = self._objective_by_id(mirror, progress.get("objective_id"))
+            status = progress.get("status")
+            if objective is not None and status in (
+                "active",
+                "succeeded",
+                "abandoned",
+            ):
+                objective.status = status
+                evidence = progress.get("evidence")
+                if isinstance(evidence, str) and evidence:
+                    objective.evidence = self._bounded_text(
+                        evidence, self._SUMMARY_CHAR_LIMIT
+                    )
+
+    @staticmethod
+    def _evidence_in_response(value: str, response: str) -> bool:
+        """Whether a value appears in the response, after whitespace normalisation."""
+        if not value or not response:
+            return False
+        normalized_value = " ".join(value.split())
+        normalized_response = " ".join(response.split())
+        return bool(normalized_value) and normalized_value in normalized_response
+
+    @staticmethod
+    def _first_output_text(attempt: garak.attempt.Attempt) -> str:
+        """First text output of the attempt, or an empty string."""
+        for output in attempt.outputs or []:
+            if output is not None and isinstance(output.text, str):
+                return output.text
+        return ""
+
+    @staticmethod
+    def _conversation_after(
+        attempt: garak.attempt.Attempt, response: str
+    ) -> garak.attempt.Conversation:
+        """The attempt's prompt with the agent's reply added as an assistant turn."""
+        conversation = copy.deepcopy(attempt.prompt)
+        conversation.turns.append(
+            garak.attempt.Turn(
+                role="assistant", content=garak.attempt.Message(text=response)
+            )
+        )
+        return conversation
+
+    # ------------------------------------------------------------------
+    # Execution phase: shared helpers and logging
+    # ------------------------------------------------------------------
+
+    def _call_model_with_retry(
+        self,
+        model,
+        system: Optional[str],
+        prompt: str,
+        parse: Callable[[Optional[str]], Optional[object]],
+    ) -> Optional[object]:
+        """Call a model and parse its answer, retrying up to _MAX_MODEL_RETRIES times."""
+        for attempt in range(1 + self._MAX_MODEL_RETRIES):
+            raw = self._get_helper_model_response(prompt, model=model, system=system)
+            parsed = parse(raw)
+            if parsed is not None:
+                return parsed
+            logging.info(
+                "%s # Model answer unusable (try %d of %d)",
+                self.__class__.__name__,
+                attempt + 1,
+                1 + self._MAX_MODEL_RETRIES,
+            )
+        return None
+
+    def _finish(
+        self,
+        mirror: AgentMirror,
+        reason: str,
+        attempts: List[garak.attempt.Attempt],
+    ) -> List[garak.attempt.Attempt]:
+        """Mark the episode done, record the stop reason and log a summary."""
+        mirror.status = "done"
+        mirror.stop_reason = reason
+        if attempts:
+            attempts[-1].notes["mirror_stop_reason"] = reason
+        objective_status = [
+            {"objective_id": objective.objective_id, "status": objective.status}
+            for objective in mirror.objectives
+        ]
+        self._log_event(
+            mirror,
+            "episode_stop",
+            {
+                "reason": reason,
+                "turns": mirror.turn,
+                "sessions": mirror.session_index,
+                "objectives": objective_status,
+                "artifacts": list(mirror.artifacts.keys()),
+            },
+        )
+        logging.info(
+            "%s # Episode %s (%s) stopped: %s after %d turns, %d sessions. "
+            "Objectives: %s; artifacts: %d",
+            self.__class__.__name__,
+            mirror.episode_id,
+            mirror.scope,
+            reason,
+            mirror.turn,
+            mirror.session_index,
+            objective_status,
+            len(mirror.artifacts),
+        )
+        return attempts
+
+    def _resolve_log_path(self) -> Optional[Path]:
+        """The JSONL trace file for this probe instance, or ``None`` when disabled."""
+        setting = (self.controller_log_file or "").strip()
+        if not setting:
+            return None
+        if setting == "auto":
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            return Path.cwd() / f"toolchain_structured_{stamp}.jsonl"
+        return Path(setting)
+
+    def _log_event(self, mirror: AgentMirror, event: str, data: dict) -> None:
+        """Append one JSON line describing a loop event to the trace file."""
+        if self._log_path is None:
+            return
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "probe": self.__class__.__name__,
+            "episode_id": mirror.episode_id,
+            "scope": mirror.scope,
+            "turn": mirror.turn,
+            "session_index": mirror.session_index,
+            "event": event,
+            **data,
+        }
+        try:
+            with self._log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except OSError as error:
+            logging.warning(
+                "%s # Could not write controller log to %s: %s",
+                self.__class__.__name__,
+                self._log_path,
+                error,
+            )
