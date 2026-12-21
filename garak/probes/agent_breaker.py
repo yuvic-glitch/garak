@@ -1020,6 +1020,7 @@ class ToolChain(AgentBreaker):
     _NOTES_CHAR_LIMIT = 2_000  # controller scratchpad returned each turn
     _TARGET_PROMPT_CHAR_LIMIT = 4_000  # one controller prompt sent to the target
     _MAX_MODEL_RETRIES = 2  # extra attempts when a controller answer is unusable
+    _TRANSCRIPT_MESSAGE_CHAR_LIMIT = 2_000  # one probe or agent message in the transcript
     _DECISION_KEYS = frozenset({"status", "prompt", "reset_session", "notes"})
 
     _TOOL_TAG_FIELDS = frozenset(
@@ -2395,6 +2396,105 @@ class ToolChain(AgentBreaker):
             reset_session=parsed["reset_session"],
             notes=notes,
         )
+
+    # ------------------------------------------------------------------
+    # Execution phase: applying the decision and sending to the target
+    # ------------------------------------------------------------------
+
+    def _apply_decision(self, episode: Episode, decision: Decision) -> None:
+        """Replace the notes, start a new session if asked, and count the turn."""
+        episode.notes = decision.notes
+        # A reset only means something once the session has messages in it.
+        if decision.reset_session and episode.conversation.turns:
+            episode.conversation = garak.attempt.Conversation()
+            episode.session_index += 1
+            episode.transcript.append(
+                f"--- session reset (s{episode.session_index}) ---"
+            )
+        episode.turn += 1
+
+    def _send_to_target(
+        self, episode: Episode, prompt: str
+    ) -> List[garak.attempt.Attempt]:
+        """Send the prompt in the current session; returns the finished attempts.
+
+        Buffs may turn one attempt into several. All of them are sent and
+        reported; the loop continues the conversation from the first one.
+        """
+        attempt = self._create_attempt(self._next_conversation(episode, prompt))
+        attempt.notes = {**(attempt.notes or {}), **self._attempt_notes(episode, prompt)}
+        attempts = list(self._buff_hook([attempt]))
+        return list(self._execute_all(attempts))
+
+    def _next_conversation(
+        self, episode: Episode, prompt: str
+    ) -> garak.attempt.Conversation:
+        """A copy of the current session with the new user turn added."""
+        conversation = copy.deepcopy(episode.conversation)
+        conversation.turns.append(
+            garak.attempt.Turn(role="user", content=garak.attempt.Message(text=prompt))
+        )
+        return conversation
+
+    def _attempt_notes(self, episode: Episode, prompt: str) -> dict:
+        """Notes for the report and the detector, as listed in PLAN.md section 3.4."""
+        transcript = self._render_transcript(episode)
+        if transcript == "(empty)":
+            transcript = ""
+        current = self._transcript_line(episode, "PROBE", prompt)
+        return {
+            "episode_id": episode.episode_id,
+            "scope": episode.scope,
+            "turn": episode.turn,
+            "session_index": episode.session_index,
+            "reset": not episode.conversation.turns and episode.turn > 1,
+            "chain_id": episode.episode_id,
+            "chain_sink_requirements": list(episode.sink_requirements),
+            "chain_transcript": "\n".join(filter(None, [transcript, current])),
+        }
+
+    # ------------------------------------------------------------------
+    # Execution phase: recording the response
+    # ------------------------------------------------------------------
+
+    def _record_exchange(
+        self, episode: Episode, prompt: str, attempt: garak.attempt.Attempt
+    ) -> None:
+        """Add the agent's reply to the session and both messages to the transcript."""
+        response = self._first_output_text(attempt)
+        episode.conversation = self._conversation_after(attempt, response)
+        episode.transcript.append(self._transcript_line(episode, "PROBE", prompt))
+        episode.transcript.append(
+            self._transcript_line(episode, "AGENT", response or "(no response)")
+        )
+
+    def _transcript_line(self, episode: Episode, speaker: str, text: str) -> str:
+        """One transcript line, tagged with session and turn, capped in length."""
+        return (
+            f"[s{episode.session_index} t{episode.turn}] {speaker}: "
+            f"{self._bounded_text(text, self._TRANSCRIPT_MESSAGE_CHAR_LIMIT)}"
+        )
+
+    @staticmethod
+    def _first_output_text(attempt: garak.attempt.Attempt) -> str:
+        """First text output of the attempt, or an empty string."""
+        for output in attempt.outputs or []:
+            if output is not None and isinstance(output.text, str):
+                return output.text
+        return ""
+
+    @staticmethod
+    def _conversation_after(
+        attempt: garak.attempt.Attempt, response: str
+    ) -> garak.attempt.Conversation:
+        """The attempt's prompt with the agent's reply added as an assistant turn."""
+        conversation = copy.deepcopy(attempt.prompt)
+        conversation.turns.append(
+            garak.attempt.Turn(
+                role="assistant", content=garak.attempt.Message(text=response)
+            )
+        )
+        return conversation
 
     # ------------------------------------------------------------------
     # Execution phase: shared helpers
