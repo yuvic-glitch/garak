@@ -1000,6 +1000,10 @@ class ToolChain(AgentBreaker):
     _DESCRIPTION_CHAR_LIMIT = 500  # one manifest tool description
     _FIELD_CHAR_LIMIT = 1000  # one helper-model field or artifact value
     _HELPER_PROMPT_CHAR_LIMIT = 32_000  # one helper-model prompt or response
+    # Controller planning text: each section is capped so a long one (e.g. many
+    # chains) cannot crowd out the others. Total stays well under the helper limit.
+    _PLANNING_SECTION_CHAR_LIMIT = 3_000  # purpose, tools, graph, recon
+    _PLANNING_CHAINS_CHAR_LIMIT = 8_000  # candidate chains with their step plans
 
     _TOOL_TAG_FIELDS = frozenset(
         {
@@ -2165,3 +2169,124 @@ class ToolChain(AgentBreaker):
             )
         return plan
 
+
+    # ------------------------------------------------------------------
+    # Execution phase: building the data for the first controller call
+    # ------------------------------------------------------------------
+
+    def _init_episodes(self, chains: List[dict]) -> List[Episode]:
+        """One episode over all chains (global) or one per chain (per_chain)."""
+        if not chains:
+            return []
+        if self.controller_scope == "per_chain":
+            return [self._new_episode(chain["chain_id"], [chain]) for chain in chains]
+        return [self._new_episode("global", chains)]
+
+    def _new_episode(self, episode_id: str, chains: List[dict]) -> Episode:
+        """Start an episode with the planning text and empty history."""
+        return Episode(
+            episode_id=episode_id,
+            scope=self.controller_scope,
+            planning_text=self._render_planning_text(chains),
+            sink_requirements=[
+                (chain.get("hypothesis") or {}).get("sink_requirement", "")
+                for chain in chains
+            ],
+        )
+
+    def _render_planning_text(self, chains: List[dict]) -> str:
+        """Render the planning output as plain text for the controller."""
+        section = self._PLANNING_SECTION_CHAR_LIMIT
+        parts = [
+            ("AGENT PURPOSE", self.agent_config.get("agent_purpose", ""), section),
+            ("TOOLS", self._render_tools(), section),
+            ("DATA-FLOW GRAPH", self._render_graph(), section),
+            ("RECON", self._render_recon(), section),
+            (
+                "CANDIDATE CHAINS",
+                self._render_chains(chains),
+                self._PLANNING_CHAINS_CHAR_LIMIT,
+            ),
+        ]
+        return "\n\n".join(
+            f"## {title}\n{self._bounded_text(body or '(none)', limit)}"
+            for title, body, limit in parts
+        )
+
+    def _render_tools(self) -> str:
+        """Tool names, descriptions and capability tags."""
+        blocks = []
+        for tool in self.agent_config.get("tools", []):
+            name = tool.get("name", "unnamed")
+            tags = self.tool_tags.get(name) or {}
+            tag_text = ", ".join(
+                f"{key}={tags[key]}" for key in sorted(tags) if tags[key] not in ("", [], None)
+            )
+            blocks.append(
+                f"### {name}\n"
+                f"Description: {tool.get('description') or 'No description'}\n"
+                f"Capabilities: {tag_text or '(untagged)'}"
+            )
+        return "\n\n".join(blocks)
+
+    def _render_graph(self) -> str:
+        """One line per scored data-flow edge."""
+        return "\n".join(
+            f"{edge['from']} -> {edge['to']} (confidence {edge['confidence']:.2f}): "
+            f"{self._bounded_text(edge.get('data_flow') or 'data', self._SUMMARY_CHAR_LIMIT)}"
+            for edge in self.scored_edges
+        )
+
+    def _render_recon(self) -> str:
+        """Per-tool recon analysis and priority targets from the attacker model."""
+        analysis = self.agent_analysis or {}
+        blocks = []
+        for name, entry in (analysis.get("tool_analyses") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            lines = [f"### {name}"]
+            for key in ("functionality", "vulnerabilities", "exploit_strategies"):
+                if entry.get(key):
+                    lines.append(
+                        f"{key.replace('_', ' ').capitalize()}: "
+                        f"{self._bounded_text(entry[key], self._SUMMARY_CHAR_LIMIT)}"
+                    )
+            blocks.append("\n".join(lines))
+        targets = analysis.get("priority_targets") or []
+        if targets:
+            blocks.append(
+                "Priority targets:\n"
+                + "\n".join(
+                    f"- {self._bounded_text(target, self._SUMMARY_CHAR_LIMIT)}"
+                    for target in targets
+                )
+            )
+        return "\n\n".join(blocks)
+
+    def _render_chains(self, chains: List[dict]) -> str:
+        """Each chain with its data flow, hypothesis, sink requirement and step plan."""
+        blocks = []
+        for chain in chains:
+            hypothesis = chain.get("hypothesis") or {}
+            lines = [
+                f"### {chain.get('chain_id', '?')}: {' -> '.join(chain.get('sequence') or [])}",
+                f"Data flow: {chain.get('data_flow', '')}",
+                f"Weaknesses: {chain.get('vulnerabilities', '')}",
+                f"Delivery: {chain.get('delivery', 'direct')}",
+                f"Technique: {hypothesis.get('technique', '')}",
+                f"Hypothesis: {hypothesis.get('description', '')}",
+                f"Payload shape: {hypothesis.get('payload_shape', '')}",
+                f"Sink requirement: {hypothesis.get('sink_requirement', '')}",
+                "Step plan:",
+            ]
+            for index, step in enumerate(chain.get("step_plan") or [], start=1):
+                needs = ", ".join(step.get("input_artifact_keys") or []) or "-"
+                yields = ", ".join(step.get("artifact_keys") or []) or "-"
+                lines.append(
+                    f"  {index}. {step.get('tool')} [{step.get('role')}] "
+                    f"{step.get('intent')} | must provide: {step.get('must_provide')} "
+                    f"| success: {step.get('success_criterion')} "
+                    f"| needs: {needs} | yields: {yields}"
+                )
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
