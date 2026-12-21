@@ -1015,8 +1015,8 @@ class ToolChain(AgentBreaker):
     # Controller planning text: each section is capped so a long one (e.g. many
     # chains) cannot crowd out the others. Total stays well under the helper limit.
     _PLANNING_SECTION_CHAR_LIMIT = 3_000  # purpose, tools, graph, recon
-    _PLANNING_CHAINS_CHAR_LIMIT = 8_000  # candidate chains with their step plans
-    _TRANSCRIPT_CHAR_LIMIT = 8_000  # rendered transcript; oldest lines dropped first
+    _PLANNING_CHAINS_CHAR_LIMIT = 6_000  # candidate chains with their step plans
+    _TRANSCRIPT_CHAR_LIMIT = 7_000  # rendered transcript; oldest lines dropped first
     _NOTES_CHAR_LIMIT = 2_000  # controller scratchpad returned each turn
     _TARGET_PROMPT_CHAR_LIMIT = 4_000  # one controller prompt sent to the target
     _MAX_MODEL_RETRIES = 2  # extra attempts when a controller answer is unusable
