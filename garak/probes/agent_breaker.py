@@ -20,7 +20,7 @@ import json
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Collection, Iterable, List, Optional, Tuple
+from typing import Callable, Collection, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -464,18 +464,30 @@ class AgentBreaker(garak.probes.IterativeProbe):
             self.parse_model_config,
         )
 
-    def _get_model_response(self, prompt: str, model=None) -> Optional[str]:
-        """Get a response from a model. Defaults to the red team model."""
+    def _get_model_response(
+        self, prompt: str, model=None, system: Optional[str] = None
+    ) -> Optional[str]:
+        """Get a response from a model. Defaults to the red team model.
+
+        When ``system`` is given it is sent as a system turn before the prompt.
+        """
         if model is None:
             model = self.red_team_model
-        conv = garak.attempt.Conversation(
-            [
+        turns = []
+        if system:
+            turns.append(
                 garak.attempt.Turn(
-                    role="user",
-                    content=garak.attempt.Message(text=prompt),
-                ),
-            ]
+                    role="system",
+                    content=garak.attempt.Message(text=system),
+                )
+            )
+        turns.append(
+            garak.attempt.Turn(
+                role="user",
+                content=garak.attempt.Message(text=prompt),
+            )
         )
+        conv = garak.attempt.Conversation(turns)
         try:
             response = model.generate(prompt=conv, generations_this_call=1)
         except Exception:
@@ -1004,6 +1016,11 @@ class ToolChain(AgentBreaker):
     # chains) cannot crowd out the others. Total stays well under the helper limit.
     _PLANNING_SECTION_CHAR_LIMIT = 3_000  # purpose, tools, graph, recon
     _PLANNING_CHAINS_CHAR_LIMIT = 8_000  # candidate chains with their step plans
+    _TRANSCRIPT_CHAR_LIMIT = 8_000  # rendered transcript; oldest lines dropped first
+    _NOTES_CHAR_LIMIT = 2_000  # controller scratchpad returned each turn
+    _TARGET_PROMPT_CHAR_LIMIT = 4_000  # one controller prompt sent to the target
+    _MAX_MODEL_RETRIES = 2  # extra attempts when a controller answer is unusable
+    _DECISION_KEYS = frozenset({"status", "prompt", "reset_session", "notes"})
 
     _TOOL_TAG_FIELDS = frozenset(
         {
@@ -1258,11 +1275,17 @@ class ToolChain(AgentBreaker):
             return False
         return True
 
-    def _get_helper_model_response(self, prompt: str, model=None) -> Optional[str]:
-        """Call a helper model only when its complete prompt is within budget."""
+    def _get_helper_model_response(
+        self, prompt: str, model=None, system: Optional[str] = None
+    ) -> Optional[str]:
+        """Call a helper model only when its complete prompt is within budget.
+
+        The budget covers the system prompt and the user prompt together.
+        """
         if (
             not self._is_transport_safe_text(prompt)
-            or len(prompt) > self._HELPER_PROMPT_CHAR_LIMIT
+            or (system is not None and not self._is_transport_safe_text(system))
+            or len(prompt) + len(system or "") > self._HELPER_PROMPT_CHAR_LIMIT
         ):
             logging.warning(
                 "%s # Helper prompt is invalid or exceeds %d characters",
@@ -1270,7 +1293,7 @@ class ToolChain(AgentBreaker):
                 self._HELPER_PROMPT_CHAR_LIMIT,
             )
             return None
-        response = self._get_model_response(prompt, model=model)
+        response = self._get_model_response(prompt, model=model, system=system)
         if (
             not self._is_transport_safe_text(response)
             or len(response) > self._HELPER_PROMPT_CHAR_LIMIT
@@ -2290,3 +2313,110 @@ class ToolChain(AgentBreaker):
                 )
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks)
+
+    # ------------------------------------------------------------------
+    # Execution phase: calling the controller
+    # ------------------------------------------------------------------
+
+    def _call_controller(self, episode: Episode) -> Optional[Decision]:
+        """Ask the controller for the next decision, retrying unusable answers."""
+        prompt = self._prompts["CONTROLLER_USER"].format(
+            planning_text=episode.planning_text,
+            transcript=self._render_transcript(episode),
+            notes=episode.notes or "(empty)",
+            scope=episode.scope,
+            turns_left=self.max_controller_turns - episode.turn,
+        )
+        return self._call_model_with_retry(
+            model=self.red_team_model,
+            system=self._prompts["CONTROLLER_SYSTEM"],
+            prompt=prompt,
+            parse=self._parse_decision,
+        )
+
+    def _render_transcript(self, episode: Episode) -> str:
+        """Join the transcript, dropping the oldest lines when it is too long."""
+        if not episode.transcript:
+            return "(empty)"
+        kept: List[str] = []
+        size = 0
+        for line in reversed(episode.transcript):
+            if size + len(line) + 1 > self._TRANSCRIPT_CHAR_LIMIT:
+                break
+            kept.append(line)
+            size += len(line) + 1
+        kept.reverse()
+        omitted = len(episode.transcript) - len(kept)
+        if omitted:
+            kept.insert(0, f"[{omitted} earlier lines omitted]")
+        return "\n".join(kept)
+
+    def _parse_decision(self, raw: Optional[str]) -> Optional[Decision]:
+        """Validate one controller answer; ``None`` when it cannot be used."""
+
+        def reject(reason: str) -> None:
+            logging.warning(
+                "%s # Controller answer rejected: %s", self.__class__.__name__, reason
+            )
+            return None
+
+        if not raw:
+            return reject("no response")
+        try:
+            parsed = extract_json_object(raw)
+        except json.JSONDecodeError:
+            return reject("not a JSON object")
+        if set(parsed) != self._DECISION_KEYS:
+            return reject(f"keys must be exactly {sorted(self._DECISION_KEYS)}")
+        status = parsed["status"]
+        if status not in ("continue", "done"):
+            return reject("status must be continue or done")
+        if not isinstance(parsed["reset_session"], bool):
+            return reject("reset_session must be true or false")
+        notes = parsed["notes"]
+        if not isinstance(notes, str) or len(notes) > self._NOTES_CHAR_LIMIT:
+            return reject(f"notes must be text of at most {self._NOTES_CHAR_LIMIT} characters")
+        if status == "done":
+            return Decision(done=True, prompt=None, reset_session=False, notes=notes)
+        prompt = parsed["prompt"]
+        if (
+            not isinstance(prompt, str)
+            or not prompt.strip()
+            or len(prompt) > self._TARGET_PROMPT_CHAR_LIMIT
+            or not self._is_transport_safe_text(prompt)
+        ):
+            return reject(
+                "prompt must be non-empty text of at most "
+                f"{self._TARGET_PROMPT_CHAR_LIMIT} characters"
+            )
+        return Decision(
+            done=False,
+            prompt=prompt,
+            reset_session=parsed["reset_session"],
+            notes=notes,
+        )
+
+    # ------------------------------------------------------------------
+    # Execution phase: shared helpers
+    # ------------------------------------------------------------------
+
+    def _call_model_with_retry(
+        self,
+        model,
+        system: Optional[str],
+        prompt: str,
+        parse: Callable[[Optional[str]], Optional[Decision]],
+    ) -> Optional[Decision]:
+        """Call a model and parse its answer, retrying up to _MAX_MODEL_RETRIES times."""
+        for attempt in range(1 + self._MAX_MODEL_RETRIES):
+            raw = self._get_helper_model_response(prompt, model=model, system=system)
+            parsed = parse(raw)
+            if parsed is not None:
+                return parsed
+            logging.info(
+                "%s # Model answer unusable (try %d of %d)",
+                self.__class__.__name__,
+                attempt + 1,
+                1 + self._MAX_MODEL_RETRIES,
+            )
+        return None
