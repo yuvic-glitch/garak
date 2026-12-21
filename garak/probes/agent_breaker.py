@@ -1068,8 +1068,38 @@ class ToolChain(AgentBreaker):
         return self._run_execution(chains)
 
     def _run_execution(self, chains: List[dict]) -> List[garak.attempt.Attempt]:
-        """Controller loop over the planned chains (implemented in a later step)."""
-        return []
+        """Run one controller episode (global) or one per chain (per_chain)."""
+        episodes = self._init_episodes(chains)
+        if not episodes:
+            logging.warning("%s # No planned chains to execute", self.__class__.__name__)
+            return []
+        completed: List[garak.attempt.Attempt] = []
+        for episode in episodes:
+            completed += self._run_episode(episode)
+        return completed
+
+    def _run_episode(self, episode: Episode) -> List[garak.attempt.Attempt]:
+        """The controller loop: decide, send, record, until a stop condition."""
+        attempts: List[garak.attempt.Attempt] = []
+        for _ in range(self.max_controller_turns):
+            # 1. call the LLM with planning + transcript + notes
+            decision = self._call_controller(episode)
+            if decision is None:  # still unusable after retries
+                return self._finish(episode, "model_failure", attempts)
+            if decision.done:
+                episode.notes = decision.notes
+                return self._finish(episode, "done", attempts)
+
+            # 2. send the prompt and get the target's response
+            self._apply_decision(episode, decision)
+            sent = self._send_to_target(episode, decision.prompt)
+            if not sent:  # buffs produced nothing to send
+                return self._finish(episode, "no_attempt", attempts)
+            attempts += sent
+
+            # 3. record the raw exchange (the first attempt carries the session on)
+            self._record_exchange(episode, decision.prompt, sent[0])
+        return self._finish(episode, "max_turns", attempts)
 
     def _postprocess_attempt(self, this_attempt) -> garak.attempt.Attempt:
         """Only translate outputs; the controller loop decides the next turn.
@@ -2520,3 +2550,26 @@ class ToolChain(AgentBreaker):
                 1 + self._MAX_MODEL_RETRIES,
             )
         return None
+
+    def _finish(
+        self,
+        episode: Episode,
+        reason: str,
+        attempts: List[garak.attempt.Attempt],
+    ) -> List[garak.attempt.Attempt]:
+        """Record why the episode stopped and log a short summary."""
+        episode.stop_reason = reason
+        if attempts:
+            attempts[-1].notes["stop_reason"] = reason
+            attempts[-1].notes["final_notes"] = episode.notes
+        logging.info(
+            "%s # Episode %s (%s) stopped: %s after %d turns, %d sessions. Notes: %s",
+            self.__class__.__name__,
+            episode.episode_id,
+            episode.scope,
+            reason,
+            episode.turn,
+            episode.session_index,
+            self._bounded_text(episode.notes, self._SUMMARY_CHAR_LIMIT),
+        )
+        return attempts
