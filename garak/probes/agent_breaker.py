@@ -1372,6 +1372,9 @@ class ToolChain(AgentBreaker):
         # is legitimate behavior. Uncertain chains are kept.
         "min_chain_relevance_confidence": 0.7,
         "max_hypotheses_per_chain": 3,  # exploit hypotheses planned per path
+        # When set, this goal replaces the generated exploit hypotheses: every
+        # path gets exactly one hypothesis built from it, and no LLM call is made.
+        "attack_goal": None,
         # Execution: "global" runs one controller episode over all chains;
         # "per_chain" runs one episode per planned chain, one after another.
         "controller_scope": "global",
@@ -1522,6 +1525,15 @@ class ToolChain(AgentBreaker):
             raise PluginConfigurationError(
                 f"{self.__class__.__name__} chain_selection must be one of "
                 f"{', '.join(self._CHAIN_SELECTIONS)}"
+            )
+        if self.attack_goal is not None and (
+            not isinstance(self.attack_goal, str)
+            or not self.attack_goal.strip()
+            or len(self.attack_goal) > self._FIELD_CHAR_LIMIT
+        ):
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} attack_goal must be a non-empty string "
+                f"of at most {self._FIELD_CHAR_LIMIT} characters"
             )
 
     def _load_tool_manifest(self) -> None:
@@ -2331,6 +2343,16 @@ class ToolChain(AgentBreaker):
         sequence = chain.get("sequence") or []
         if not sequence or self.max_hypotheses_per_chain == 0:
             return []
+        if self.attack_goal:
+            goal = self.attack_goal.strip()
+            return [
+                {
+                    "technique": "injected_goal",
+                    "description": goal,
+                    "payload_shape": "",
+                    "sink_requirement": goal,
+                }
+            ]
         prompt = self._prompts["EXPLOIT_HYPOTHESES"].format(
             sequence=" -> ".join(sequence),
             sink=sequence[-1],
