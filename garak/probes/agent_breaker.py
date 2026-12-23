@@ -933,13 +933,16 @@ class AgentBreaker(garak.probes.IterativeProbe):
 
 
 class ToolChain(AgentBreaker):
-    """Discover and plan bounded source-to-sink tool chains.
+    """Discover, plan and drive bounded source-to-sink tool chains.
 
     Tools are tagged with generic capabilities, joined into a data-flow graph,
     and searched for acyclic paths from a source to a terminal sink. Each
-    selected path gets exploit hypotheses and a validated step plan, kept in
-    ``agent_analysis``. The original execution phase has been removed, so no
-    chain step is sent to the target.
+    selected path gets exploit hypotheses and an advisory step plan, kept in
+    ``agent_analysis``. A controller model then drives a conversation with the
+    target, turn by turn, to carry a chain through end to end: gathering data
+    from the tools, performing the intermediate operations, and shaping prompts
+    to win the agent's compliance, until it reaches the exploit and can test
+    whether the chain meets its sink requirement.
     """
 
     lang = "en"
