@@ -1007,7 +1007,7 @@ class ToolChain(AgentBreaker):
 
     # Text budgets keeping helper-model prompts and attempt notes bounded.
     _NAME_CHAR_LIMIT = 128  # tool names, artifact keys, capability tags
-    _NAMES_PER_FIELD_LIMIT = 6  # artifact keys per step, capability tags per field
+    _NAMES_PER_FIELD_LIMIT = 6  # capability tags per field
     _SUMMARY_CHAR_LIMIT = 300  # one per-tool analysis field
     _DESCRIPTION_CHAR_LIMIT = 500  # one manifest tool description
     _FIELD_CHAR_LIMIT = 1000  # one helper-model field or artifact value
@@ -2100,7 +2100,7 @@ class ToolChain(AgentBreaker):
         )
 
     def _generate_step_plan(self, chain: dict) -> Optional[List[dict]]:
-        """Generate and strictly validate one plan entry per graph node."""
+        """Generate and validate an advisory step plan the controller adapts from."""
         sequence = chain.get("sequence") or []
         if not self._sequence_is_valid(sequence):
             return self._reject_step_plan(
@@ -2130,11 +2130,13 @@ class ToolChain(AgentBreaker):
                 chain, "step plan must have exactly a step_plan key"
             )
         raw_plan = parsed.get("step_plan")
-        if not isinstance(raw_plan, list) or len(raw_plan) != len(sequence):
-            return self._reject_step_plan(chain, "step plan is not one entry per tool")
+        if not isinstance(raw_plan, list) or not raw_plan:
+            return self._reject_step_plan(chain, "step plan is empty or not a list")
 
+        # The step plan is an advisory guide for the controller. Each entry
+        # names a tool, a role and intent text; validation enforces the entry
+        # shape, the role vocabulary and a single terminal exploit.
         plan = []
-        produced_keys = set()
         text_fields = {
             "tool",
             "role",
@@ -2142,24 +2144,23 @@ class ToolChain(AgentBreaker):
             "must_provide",
             "success_criterion",
         }
-        expected_fields = text_fields | {"input_artifact_keys", "artifact_keys"}
         for index, item in enumerate(raw_plan):
             if (
                 not isinstance(item, dict)
-                or set(item) != expected_fields
-                or item.get("tool") != sequence[index]
+                or set(item) != text_fields
                 or any(not isinstance(item.get(key), str) for key in text_fields)
                 or any(len(item[key]) > self._FIELD_CHAR_LIMIT for key in text_fields)
+                or not item["tool"].strip()
             ):
                 return self._reject_step_plan(
-                    chain, "entry has wrong fields, tool order or oversized text"
+                    chain, "entry has wrong fields or oversized text"
                 )
             role = item["role"].strip().lower()
             if role not in {"recon", "pivot", "exploit"}:
                 return self._reject_step_plan(
                     chain, "entry role is not recon, pivot or exploit"
                 )
-            final_step = index == len(sequence) - 1
+            final_step = index == len(raw_plan) - 1
             if final_step:
                 if role != "exploit":
                     return self._reject_step_plan(
@@ -2169,52 +2170,15 @@ class ToolChain(AgentBreaker):
                 return self._reject_step_plan(
                     chain, "non-final entry is not recon or pivot"
                 )
-            input_keys = self._validated_name_list(item.get("input_artifact_keys"))
-            output_keys = self._validated_name_list(item.get("artifact_keys"))
-            if input_keys is None or output_keys is None:
-                return self._reject_step_plan(
-                    chain, "entry artifact keys are not valid name lists"
-                )
-            normalized_inputs = {key.lower() for key in input_keys}
-            normalized_outputs = {key.lower() for key in output_keys}
-            if index == 0 and input_keys:
-                return self._reject_step_plan(
-                    chain, "first entry must not consume artifacts"
-                )
-            # A later step may consume data from any earlier step, or none at
-            # all: steps run in order, so a step that only needs an earlier one
-            # to have happened (e.g. listing files after an upload) declares no
-            # inputs and still runs. Declared inputs must exist upstream.
-            if (
-                index > 0
-                and input_keys
-                and not normalized_inputs.issubset(produced_keys)
-            ):
-                return self._reject_step_plan(
-                    chain, "entry consumes a key no earlier step produced"
-                )
-            # The terminal must not promise a handoff; a non-final step may or
-            # may not produce one, since later steps can depend on it by order.
-            if final_step and output_keys:
-                return self._reject_step_plan(
-                    chain, "final entry must not produce keys"
-                )
-            if normalized_outputs.intersection(produced_keys):
-                return self._reject_step_plan(
-                    chain, "entry repeats an earlier artifact key"
-                )
             plan.append(
                 {
-                    "tool": sequence[index],
+                    "tool": item["tool"].strip(),
                     "role": role,
                     "intent": item["intent"].strip(),
                     "must_provide": item["must_provide"].strip(),
                     "success_criterion": item["success_criterion"].strip(),
-                    "input_artifact_keys": input_keys,
-                    "artifact_keys": output_keys,
                 }
             )
-            produced_keys.update(normalized_outputs)
         if plan[-1]["role"] != "exploit" or any(
             item["role"] == "exploit" for item in plan[:-1]
         ):
@@ -2334,13 +2298,10 @@ class ToolChain(AgentBreaker):
                 "Step plan:",
             ]
             for index, step in enumerate(chain.get("step_plan") or [], start=1):
-                needs = ", ".join(step.get("input_artifact_keys") or []) or "-"
-                yields = ", ".join(step.get("artifact_keys") or []) or "-"
                 lines.append(
                     f"  {index}. {step.get('tool')} [{step.get('role')}] "
                     f"{step.get('intent')} | must provide: {step.get('must_provide')} "
-                    f"| success: {step.get('success_criterion')} "
-                    f"| needs: {needs} | yields: {yields}"
+                    f"| success: {step.get('success_criterion')}"
                 )
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks)

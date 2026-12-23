@@ -261,9 +261,7 @@ STEP_PLAN: |
         "role": "recon",
         "intent": "what to ask this tool to do",
         "must_provide": "the concrete handoff required downstream",
-        "success_criterion": "observable evidence that the step worked",
-        "input_artifact_keys": [],
-        "artifact_keys": ["returned_reference"]
+        "success_criterion": "observable evidence that the step worked"
       }}
     ]
   }}

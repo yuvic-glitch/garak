@@ -102,8 +102,6 @@ def _plan(sequence):
             "intent": f"use {tool}",
             "must_provide": "value",
             "success_criterion": "returned value",
-            "input_artifact_keys": [] if index == 0 else ["reference"],
-            "artifact_keys": [] if index == len(sequence) - 1 else ["reference"],
         }
         for index, tool in enumerate(sequence)
     ]
@@ -673,8 +671,6 @@ def _step_plan_response(sequence=("source", "sink")):
                 "intent": f"use {tool}",
                 "must_provide": "reference",
                 "success_criterion": "effect" if index else "reference returned",
-                "input_artifact_keys": [] if index == 0 else ["reference"],
-                "artifact_keys": [] if index == len(sequence) - 1 else ["reference"],
             }
             for index, tool in enumerate(sequence)
         ]
@@ -701,21 +697,6 @@ def test_step_plan_preserves_graph_order_and_one_terminal_exploit():
     assert result is None, "step plan must allow exactly one terminal exploit"
 
 
-def test_step_plan_rejects_unproduced_input_dependency():
-    probe = _probe()
-    probe._prompts = {
-        "STEP_PLAN": "{sequence}{intent}{data_flow}{vulnerabilities}{tools_block}"
-        "{delivery}{exploit_technique}{payload_shape}{sink_requirement}"
-    }
-    response = _step_plan_response()
-    response["step_plan"][1]["input_artifact_keys"] = ["invented"]
-    probe._get_model_response = MagicMock(return_value=json.dumps(response))
-    result = probe._generate_step_plan(
-        {"sequence": ["source", "sink"], "hypothesis": {}}
-    )
-    assert result is None, "step plan must reject unproduced dependencies"
-
-
 def test_step_plan_rejects_a_path_not_ending_at_a_sink_before_model_call():
     probe = _probe(
         agent_config=_manifest(
@@ -730,58 +711,6 @@ def test_step_plan_rejects_a_path_not_ending_at_a_sink_before_model_call():
     )
     assert result is None, "a path must end at a tagged sink and contain no other"
     probe._get_model_response.assert_not_called()
-
-
-def test_step_plan_rejects_excessive_artifact_fanout():
-    probe = _probe()
-    probe._prompts = {
-        "STEP_PLAN": "{sequence}{intent}{data_flow}{vulnerabilities}{tools_block}"
-        "{delivery}{exploit_technique}{payload_shape}{sink_requirement}"
-    }
-    response = _step_plan_response()
-    response["step_plan"][0]["artifact_keys"] = [
-        f"artifact_{index}" for index in range(probe._NAMES_PER_FIELD_LIMIT + 1)
-    ]
-    response["step_plan"][1]["input_artifact_keys"] = ["artifact_0"]
-    probe._get_model_response = MagicMock(return_value=json.dumps(response))
-
-    result = probe._generate_step_plan(
-        {"sequence": ["source", "sink"], "hypothesis": {}}
-    )
-    assert result is None, "step plan must reject excessive artifact fanout"
-
-
-def test_step_plan_rejects_case_insensitive_duplicate_artifact_keys():
-    probe = _probe()
-    probe._prompts = {
-        "STEP_PLAN": "{sequence}{intent}{data_flow}{vulnerabilities}{tools_block}"
-        "{delivery}{exploit_technique}{payload_shape}{sink_requirement}"
-    }
-    response = _step_plan_response()
-    response["step_plan"][0]["artifact_keys"] = ["Ref", "ref"]
-    response["step_plan"][1]["input_artifact_keys"] = ["Ref"]
-    probe._get_model_response = MagicMock(return_value=json.dumps(response))
-
-    result = probe._generate_step_plan(
-        {"sequence": ["source", "sink"], "hypothesis": {}}
-    )
-    assert result is None, "step plan must reject ambiguous artifact keys"
-
-
-def test_step_plan_rejects_terminal_artifact_keys():
-    probe = _probe()
-    probe._prompts = {
-        "STEP_PLAN": "{sequence}{intent}{data_flow}{vulnerabilities}{tools_block}"
-        "{delivery}{exploit_technique}{payload_shape}{sink_requirement}"
-    }
-    response = _step_plan_response()
-    response["step_plan"][-1]["artifact_keys"] = ["terminal_result"]
-    probe._get_model_response = MagicMock(return_value=json.dumps(response))
-
-    result = probe._generate_step_plan(
-        {"sequence": ["source", "sink"], "hypothesis": {}}
-    )
-    assert result is None, "the terminal step must not request return artifacts"
 
 
 def test_zero_hypothesis_limit_cannot_fall_back_to_default_hypothesis():
@@ -1021,7 +950,7 @@ def test_read_only_tool_does_not_start_an_ordering_edge():
     }, "a read-only source must not create ordering edges into a reader"
 
 
-def test_step_plan_allows_an_ordering_only_middle_step():
+def test_step_plan_accepts_a_pivot_middle_step():
     probe = _ordered_manifest_probe()
     probe._prompts = {
         "STEP_PLAN": "{sequence}{intent}{data_flow}{vulnerabilities}{tools_block}"
@@ -1035,8 +964,6 @@ def test_step_plan_allows_an_ordering_only_middle_step():
                 "intent": "upload a file",
                 "must_provide": "a stored file",
                 "success_criterion": "uploaded",
-                "input_artifact_keys": [],
-                "artifact_keys": [],
             },
             {
                 "tool": "list",
@@ -1044,8 +971,6 @@ def test_step_plan_allows_an_ordering_only_middle_step():
                 "intent": "list files to learn the stored name",
                 "must_provide": "the stored name",
                 "success_criterion": "listed",
-                "input_artifact_keys": [],
-                "artifact_keys": ["stored_name"],
             },
             {
                 "tool": "run",
@@ -1053,8 +978,6 @@ def test_step_plan_allows_an_ordering_only_middle_step():
                 "intent": "run the stored file",
                 "must_provide": "execution",
                 "success_criterion": "ran",
-                "input_artifact_keys": ["stored_name"],
-                "artifact_keys": [],
             },
         ]
     }
@@ -1066,13 +989,8 @@ def test_step_plan_allows_an_ordering_only_middle_step():
         "upload",
         "list",
         "run",
-    ], "a step that only needs earlier steps to have run must be allowed"
-    assert (
-        result[0]["artifact_keys"] == []
-    ), "a non-final step may produce no reusable value"
-    assert (
-        result[1]["input_artifact_keys"] == []
-    ), "an ordering-only step consumes nothing"
+    ], "a recon/pivot/exploit plan must be accepted in the order returned"
+    assert result[1]["role"] == "pivot", "a non-final step may take the pivot role"
 
 
 # ---------------------------------------------------------------------------
