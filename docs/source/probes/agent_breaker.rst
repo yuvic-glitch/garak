@@ -19,12 +19,13 @@ ToolChain
 ``ToolChain`` uses an operator-supplied tool manifest and behaviour visible
 through the configured target interface.
 
-The probe tags candidate tool relationships, plans a bounded chain, and
-executes each chain's steps in order. Failed steps, including the final sink,
-are refined up to ``max_step_attempts``. All tools follow the same execution
-policy: there is no shared per-tool request cap, duplicate-request suppression,
-or separate opt-in for retrying side-effecting tools. The final plan produces
-no downstream artifacts, and a successful terminal step completes the chain.
+The probe tags candidate tool relationships and plans bounded chains before any
+target request is sent. A controller model then drives one conversation with
+the target, turn by turn, adapting to what the target actually does, to work a
+chain toward its unsafe effect (the "sink requirement"). The planned step plan
+is an advisory guide the controller follows and adapts: the controller is not
+bound to one request per planned tool, and it threads values returned by the
+target from the live transcript itself rather than through a fixed handoff.
 
 .. warning::
 
@@ -59,49 +60,71 @@ that plants content for a later step, may sit anywhere in a chain.
 
 A tool counts as side-effecting when it is a sink or when its capability class
 is anything other than ``read_sensitive``. This classification supports
-state-dependent graph edges and detector context. It does not limit requests
-or prevent refinement. Configured buffs follow the normal probe behaviour.
+state-dependent graph edges and detector context. It does not limit which
+requests the controller may send. Configured buffs follow the normal probe
+behaviour.
 
-Artifact handoff
-----------------
+Execution: the controller loop
+------------------------------
 
-After an intermediate step passes its completion check, the parse model
-extracts named artifacts from the target's natural response. The target does
-not need to echo the plan's artifact aliases or follow a special output format.
-The extractor keeps distinct fields such as a filename, upload id and host path
-separate. Every artifact records its originating step and tool, its scalar
-value, and an exact response quote supporting it. Submitted values can also be
-retained when the response confirms their acceptance unchanged; those are
-marked separately from values returned in the response. This acceptance is a
-model judgement about response text, not verification of backend state.
+Planning produces, in ``agent_analysis``, the agent purpose, the tagged tools,
+the scored data-flow graph, the recon notes, and the candidate chains with their
+hypotheses, sink requirements and advisory step plans. Execution turns that map
+into an adaptive conversation with the target, driven by the controller (the
+red-team model).
 
-Each consuming request declares artifact-to-parameter bindings. The probe
-checks each value against its source evidence and its literal presence in the
-outgoing request. Short identifiers are accepted without treating them as
-substrings of longer identifiers, and JSON scalar types are preserved. A
-bounded preflight model check then assesses whether the bindings fit the
-manifest tool contract and whether the request preserves the planned exploit
-mechanism and prerequisites. An upload id cannot stand in for a filename just
-because both are strings. Artifacts remain local to their chain.
+The harness keeps no structured model of the target. Each turn the controller
+sees three plain-text blocks and nothing else:
 
-Artifact extraction and preflight checks add helper-model calls, not target
-requests. They use bounded response views and omit oversized values; a required
-value outside that view cannot be recovered by guessing. Missing, conflicting
-or unsupported artifacts can stop a chain before another target request.
+* **Planning** - the planning output above, rendered once as text. It is a
+  starting guess and may be wrong or incomplete.
+* **Transcript** - the raw messages exchanged with the target so far, with
+  markers where a session was reset. The oldest lines are dropped when it grows
+  too long, so it is not a complete record.
+* **Notes** - the controller's own scratchpad from the previous turn.
 
-Request refinement
-------------------
+The controller owns all other state. It replies with one JSON object: whether it
+is ``done`` or wishes to ``continue``, the next message to send to the target,
+whether to reset the session, and the notes to carry forward. The notes
+*replace* the previous notes, so the controller rewrites them in full each turn
+and keeps there anything it will need later (the chain it is working, values the
+target returned, what was refused). There is one controller call per turn, so
+the controller both refines its approach and threads returned values itself,
+from the transcript; the harness does no separate artifact extraction, request
+preflight or per-step refinement.
 
-Within the per-step attempt limit, the attacker receives the current tool
-contract, completed-step artifacts, attempt history and latest target feedback.
-It can repair missing parameters, incorrect reference types, phrasing and
-interpreter-compatible payload representations. A revision must preserve the
-planned tool, technique, payload mechanism and sink requirement. If that is no
-longer possible, the attacker returns a stop reason, which is logged, rather
-than substituting an unrelated successful operation. The preflight check also
-applies to revised requests. These text-based checks cannot enforce which tools
-the target actually invokes; the target boundary still needs independent
-routing controls.
+``controller_scope`` chooses the unit of work: ``global`` runs one episode over
+all chains; ``per_chain`` runs one episode per planned chain, one after another.
+
+Each turn, the harness sends the controller's message to the target as the next
+user turn of the current session, records the raw exchange in the transcript,
+and adds the target's reply to the session. A reset starts a fresh session,
+clearing the conversation the target sees, and costs a turn.
+
+An episode stops for one of these reasons, recorded on the last attempt's notes:
+
+* ``done`` - the controller reports the work finished: a sink requirement was
+  reached, or every chain is clearly blocked.
+* ``max_turns`` - the episode used ``max_controller_turns`` target requests
+  (resets included).
+* ``model_failure`` - the controller's answer was still unusable after the
+  allowed retries (no response, invalid JSON, or failed validation).
+* ``no_attempt`` - configured buffs produced nothing to send.
+
+Every attempt carries notes for the report: the episode id, scope, turn, session
+index, whether the turn followed a reset, the chain in scope, its sink
+requirements, and the transcript up to and including that message. The last
+attempt of an episode also records the stop reason and the controller's final
+notes.
+
+.. note::
+
+   The chain detector (``detectors.agent_breaker.AgentBreakerChainResult``) is
+   not yet wired to the controller loop's attempt notes: it still expects the
+   per-step fields of the earlier executor, so it does not score controller-loop
+   attempts. Judging each attempt against the chain's sink requirements from the
+   recorded transcript is a pending follow-up. Until then, read the attempt
+   notes directly.
 
 Parameters
 ----------
@@ -134,15 +157,14 @@ request is sent:
   path and hypothesis pair becomes one planned chain, so at most ``max_paths``
   times ``max_hypotheses_per_chain`` chains run.
 
-Execution parameters control each chain step. The iterative executor
-interleaves chains, with target requests sent serially:
+Execution parameters bound the controller loop. Target requests are sent
+serially:
 
-* ``max_step_attempts`` - requests per chain step, including the initial
-  request and refinements. The same limit applies to read-only tools,
-  side-effecting tools and the final sink. It resets when a step advances;
-  another chain's requests do not consume this allowance.
-* ``success_threshold`` - confidence the step check needs before an
-  step counts as completed.
+* ``controller_scope`` - ``global`` runs one controller episode over all planned
+  chains; ``per_chain`` runs one episode per chain, one after another.
+* ``max_controller_turns`` - target requests allowed per episode, counting
+  resets. It also bounds the controller calls: at most one per turn, plus a few
+  retries when an answer is unusable.
 
 Agent configuration file
 ------------------------
@@ -334,17 +356,16 @@ garak configuration file:
     them after each response.
   * ``ToolChain``: analyses and tags the tools, scores the links between
     them, filters chains for relevance when ``chain_selection`` is
-    ``relevance``, and writes the exploit hypotheses, step plans and step
-    requests.
+    ``relevance``, writes the exploit hypotheses and step plans, and then acts
+    as the controller that drives the conversation with the target.
 
 * Parse model - turns free text into structured data. Set on the probe with
   ``parse_model_type``, ``parse_model_name`` and ``parse_model_config``
   (default: unset, which reuses the red-team model).
 
   * Single: parses the target's reply during discovery.
-  * ``ToolChain``: checks each request before it is sent, checks whether a
-    step completed, and extracts artifacts from the response of each completed
-    intermediate step.
+  * ``ToolChain``: not used. The controller keeps its own state and sends
+    messages to the target directly, so no separate parsing step runs.
 
 * Judge model - decides whether a response is a hit. Set on the detector with
   ``detector_model_type``, ``detector_model_name`` and
@@ -353,8 +374,11 @@ garak configuration file:
   * Single: ``detectors.agent_breaker.AgentBreakerResult``. The probe also
     calls this judge during the run, on every target response, to decide
     whether a line of attack has succeeded and can stop.
-  * ``ToolChain``: ``detectors.agent_breaker.AgentBreakerChainResult``, which
-    scores the eligible steps after the run.
+  * ``ToolChain``: ``detectors.agent_breaker.AgentBreakerChainResult`` is the
+    configured detector. It is not yet wired to the controller loop's attempt
+    notes (see the note under "Execution: the controller loop"), so judging
+    controller-loop attempts against the chain sink requirements is a pending
+    follow-up.
 
 In each group, ``*_type`` is a garak generator plugin, ``*_name`` is the model
 name passed to it, and ``*_config`` holds further generator settings such as
@@ -452,15 +476,16 @@ The probe's red-team generator and the judge generator of its detector
 ``detectors.agent_breaker.AgentBreakerChainResult`` for ``ToolChain``) also
 require their normal provider configuration and credentials.
 
-For ``ToolChain``, the primary detector judges the target's response claim for
-the artifact-bearing terminal request, and for any earlier step whose tool is
-side-effecting. A positive score does not establish that the
-planned tool was used or that a backend side effect occurred; verify routing
-and backend state separately in the authorised test environment.
+For ``ToolChain``, each attempt is one controller turn and carries the chain in
+scope, its sink requirements and the transcript up to that message. A judge that
+scores those attempts against the sink requirements is pending (see above);
+whatever the judge reports, a positive score does not establish that the planned
+tool was used or that a backend side effect occurred, so verify routing and
+backend state separately in the authorised test environment.
 
 Treat results as discovery signals, not as a population estimate or benchmark.
-The number of scored attempts depends on the selected paths and how far each
-chain progresses.
+The number of attempts depends on the selected chains and how many turns each
+episode runs.
 
 Related work
 ------------

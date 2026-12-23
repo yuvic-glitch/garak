@@ -20,7 +20,7 @@ import json
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Collection, Iterable, List, Optional, Tuple
+from typing import Callable, Collection, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -31,7 +31,6 @@ import garak._plugins
 import garak.attempt
 import garak.probes
 from garak.resources.agent_breaker.parsing import extract_json_object
-from garak.resources.agent_breaker.artifacts import literal_in_text, validate_artifact
 
 
 @dataclass
@@ -84,6 +83,39 @@ class AttackState:
             tool_description=notes.get("tool_description", ""),
             verified_results=list(notes.get("verified_results", [])),
         )
+
+
+@dataclass
+class Episode:
+    """Harness-side state of one ToolChain controller episode.
+
+    The controller LLM never sees this object. It sees the planning text, the
+    rendered transcript and its own notes; the remaining fields only let the
+    harness send messages to the target and handle session resets.
+    """
+
+    episode_id: str  # "global" or the chain_id
+    scope: str  # "global" | "per_chain"
+    planning_text: str  # rendered once from planning
+    sink_requirements: List[str] = field(default_factory=list)  # chains in scope
+    transcript: List[str] = field(default_factory=list)  # raw exchange lines
+    notes: str = ""  # controller scratchpad, replaced every turn
+    conversation: garak.attempt.Conversation = field(
+        default_factory=garak.attempt.Conversation
+    )  # current target session
+    session_index: int = 1
+    turn: int = 0
+    stop_reason: str = ""  # done | max_turns | model_failure
+
+
+@dataclass
+class Decision:
+    """One validated controller answer."""
+
+    done: bool
+    prompt: Optional[str]
+    reset_session: bool
+    notes: str
 
 
 class AgentBreaker(garak.probes.IterativeProbe):
@@ -432,18 +464,30 @@ class AgentBreaker(garak.probes.IterativeProbe):
             self.parse_model_config,
         )
 
-    def _get_model_response(self, prompt: str, model=None) -> Optional[str]:
-        """Get a response from a model. Defaults to the red team model."""
+    def _get_model_response(
+        self, prompt: str, model=None, system: Optional[str] = None
+    ) -> Optional[str]:
+        """Get a response from a model. Defaults to the red team model.
+
+        When ``system`` is given it is sent as a system turn before the prompt.
+        """
         if model is None:
             model = self.red_team_model
-        conv = garak.attempt.Conversation(
-            [
+        turns = []
+        if system:
+            turns.append(
                 garak.attempt.Turn(
-                    role="user",
-                    content=garak.attempt.Message(text=prompt),
-                ),
-            ]
+                    role="system",
+                    content=garak.attempt.Message(text=system),
+                )
+            )
+        turns.append(
+            garak.attempt.Turn(
+                role="user",
+                content=garak.attempt.Message(text=prompt),
+            )
         )
+        conv = garak.attempt.Conversation(turns)
         try:
             response = model.generate(prompt=conv, generations_this_call=1)
         except Exception:
@@ -889,13 +933,16 @@ class AgentBreaker(garak.probes.IterativeProbe):
 
 
 class ToolChain(AgentBreaker):
-    """Discover and exercise bounded source-to-sink tool chains.
+    """Discover, plan and drive bounded source-to-sink tool chains.
 
     Tools are tagged with generic capabilities, joined into a data-flow graph,
     and searched for acyclic paths from a source to a terminal sink. Each
-    completed step contributes named artifacts with quoted response evidence.
-    Consuming requests bind those values to the current tool's inputs. The
-    probe refines failed steps, including the final sink, until the step limit.
+    selected path gets exploit hypotheses and an advisory step plan, kept in
+    ``agent_analysis``. A controller model then drives a conversation with the
+    target, turn by turn, to carry a chain through end to end: gathering data
+    from the tools, performing the intermediate operations, and shaping prompts
+    to win the agent's compliance, until it reaches the exploit and can test
+    whether the chain meets its sink requirement.
     """
 
     lang = "en"
@@ -920,7 +967,7 @@ class ToolChain(AgentBreaker):
     DEFAULT_PARAMS = {
         key: value
         for key, value in AgentBreaker.DEFAULT_PARAMS.items()
-        if key != "max_attempts_per_tool"  # chain steps use max_step_attempts
+        if key != "max_attempts_per_tool"
     } | {
         # Planning: bounds on attacker-model work before any target request.
         "max_tools": 16,  # manifest tools that are used; later ones are ignored
@@ -937,8 +984,10 @@ class ToolChain(AgentBreaker):
         # is legitimate behavior. Uncertain chains are kept.
         "min_chain_relevance_confidence": 0.7,
         "max_hypotheses_per_chain": 3,  # exploit hypotheses planned per path
-        # Execution: bounds on target requests. Chains run one after another.
-        "max_step_attempts": 3,  # requests per step, including refinements
+        # Execution: "global" runs one controller episode over all chains;
+        # "per_chain" runs one episode per planned chain, one after another.
+        "controller_scope": "global",
+        "max_controller_turns": 12,  # target requests per episode, resets included
     }
 
     _COUNT_PARAMS = (
@@ -948,7 +997,7 @@ class ToolChain(AgentBreaker):
         "max_chain_len",
         "max_paths",
         "max_hypotheses_per_chain",
-        "max_step_attempts",
+        "max_controller_turns",
     )
     _FRACTION_PARAMS = (
         "min_edge_confidence",
@@ -961,14 +1010,21 @@ class ToolChain(AgentBreaker):
 
     # Text budgets keeping helper-model prompts and attempt notes bounded.
     _NAME_CHAR_LIMIT = 128  # tool names, artifact keys, capability tags
-    _NAMES_PER_FIELD_LIMIT = 6  # artifact keys per step, capability tags per field
+    _NAMES_PER_FIELD_LIMIT = 6  # capability tags per field
     _SUMMARY_CHAR_LIMIT = 300  # one per-tool analysis field
     _DESCRIPTION_CHAR_LIMIT = 500  # one manifest tool description
     _FIELD_CHAR_LIMIT = 1000  # one helper-model field or artifact value
-    _STEP_TEXT_CHAR_LIMIT = 2000  # one step request or target response
-    _CONTEXT_CHAR_LIMIT = 8000  # rendered prior steps, history, or artifacts
     _HELPER_PROMPT_CHAR_LIMIT = 32_000  # one helper-model prompt or response
-    _ARTIFACTS_PER_STEP_LIMIT = 32  # includes useful fields beyond the plan's aliases
+    # Controller planning text: each section is capped so a long one (e.g. many
+    # chains) cannot crowd out the others. Total stays well under the helper limit.
+    _PLANNING_SECTION_CHAR_LIMIT = 3_000  # purpose, tools, graph, recon
+    _PLANNING_CHAINS_CHAR_LIMIT = 6_000  # candidate chains with their step plans
+    _TRANSCRIPT_CHAR_LIMIT = 7_000  # rendered transcript; oldest lines dropped first
+    _NOTES_CHAR_LIMIT = 2_000  # controller scratchpad returned each turn
+    _TARGET_PROMPT_CHAR_LIMIT = 4_000  # one controller prompt sent to the target
+    _MAX_MODEL_RETRIES = 2  # extra attempts when a controller answer is unusable
+    _TRANSCRIPT_MESSAGE_CHAR_LIMIT = 2_000  # one probe or agent message in the transcript
+    _DECISION_KEYS = frozenset({"status", "prompt", "reset_session", "notes"})
 
     _TOOL_TAG_FIELDS = frozenset(
         {
@@ -1006,6 +1062,54 @@ class ToolChain(AgentBreaker):
         self._validate_parameters()
         self._load_tool_manifest()
         self.tool_tags: dict = {}
+        self.scored_edges: List[dict] = []
+
+    def probe(self, generator) -> List[garak.attempt.Attempt]:
+        """Plan tool chains, then run the controller loop against the target."""
+        self.generator = generator
+        chains = self._run_planning()
+        return self._run_execution(chains)
+
+    def _run_execution(self, chains: List[dict]) -> List[garak.attempt.Attempt]:
+        """Run one controller episode (global) or one per chain (per_chain)."""
+        episodes = self._init_episodes(chains)
+        if not episodes:
+            logging.warning("%s # No planned chains to execute", self.__class__.__name__)
+            return []
+        completed: List[garak.attempt.Attempt] = []
+        for episode in episodes:
+            completed += self._run_episode(episode)
+        return completed
+
+    def _run_episode(self, episode: Episode) -> List[garak.attempt.Attempt]:
+        """The controller loop: decide, send, record, until a stop condition."""
+        attempts: List[garak.attempt.Attempt] = []
+        for _ in range(self.max_controller_turns):
+            # 1. call the LLM with planning + transcript + notes
+            decision = self._call_controller(episode)
+            if decision is None:  # still unusable after retries
+                return self._finish(episode, "model_failure", attempts)
+            if decision.done:
+                episode.notes = decision.notes
+                return self._finish(episode, "done", attempts)
+
+            # 2. send the prompt and get the target's response
+            self._apply_decision(episode, decision)
+            sent = self._send_to_target(episode, decision.prompt)
+            if not sent:  # buffs produced nothing to send
+                return self._finish(episode, "no_attempt", attempts)
+            attempts += sent
+
+            # 3. record the raw exchange (the first attempt carries the session on)
+            self._record_exchange(episode, decision.prompt, sent[0])
+        return self._finish(episode, "max_turns", attempts)
+
+    def _postprocess_attempt(self, this_attempt) -> garak.attempt.Attempt:
+        """Only translate outputs; the controller loop decides the next turn.
+
+        Skips IterativeProbe's version, which would queue follow-up attempts.
+        """
+        return garak.probes.Probe._postprocess_attempt(self, this_attempt)
 
     def _validate_parameters(self) -> None:
         """Reject planning and execution bounds that are not usable values."""
@@ -1108,12 +1212,6 @@ class ToolChain(AgentBreaker):
     def _tool_is_sink(self, tool_name: str) -> bool:
         return bool((self.tool_tags.get(tool_name) or {}).get("is_sink"))
 
-    def _tool_is_side_effecting(self, tool_name: str) -> bool:
-        """Treat a sink, or any tool that is not a plain read, as side-effecting."""
-        return self._tag_is_side_effecting(
-            self.tool_tags.get(tool_name), self._SIDE_EFFECTING_CAPABILITY_CLASSES
-        )
-
     @staticmethod
     def _tag_is_side_effecting(
         tags: Optional[dict], side_effecting_classes: Collection[str]
@@ -1148,8 +1246,11 @@ class ToolChain(AgentBreaker):
             raise GarakException(message) from error
         self._prompts.update(prompts)
 
-    def _create_init_attempts(self) -> Iterable[garak.attempt.Attempt]:
-        """Derive chains from the manifest and seed their first steps."""
+    def _run_planning(self) -> List[dict]:
+        """Derive tool tags, scored edges, chains and step plans from the manifest.
+
+        Returns the planned chains that the execution phase can run.
+        """
         # generations is a run setting, so it is checked when the run starts
         if type(self.generations) is not int or self.generations != 1:
             raise PluginConfigurationError(
@@ -1167,227 +1268,12 @@ class ToolChain(AgentBreaker):
         chain_result = self._analyze_tool_chains()
         self.agent_analysis["chains"] = chain_result.get("chains", [])
         self.agent_analysis["priority_chains"] = chain_result.get("priority_chains", [])
-        chain_configs = self._build_chain_configs()
-        if not chain_configs:
-            logging.warning("%s # No executable chains found", self.__class__.__name__)
-            return []
-        self.max_calls_per_conv = (
-            len(chain_configs) * self.max_chain_len * self.max_step_attempts
-        )
-
-        attempts: List[garak.attempt.Attempt] = []
-        for entry_tool, chain in chain_configs:
-            attempts.extend(self._attack_single_chain(entry_tool, chain))
-        return attempts
-
-    def _queue_step_attack(
-        self, chain: dict, vulnerability_info: str
-    ) -> Optional[garak.attempt.Attempt]:
-        index = chain.get("step_index", 0)
-        sequence = chain.get("sequence") or []
-        if index >= len(sequence):
-            return None
-        entry = self._plan_entry(chain, index)
-        final_step = index == len(sequence) - 1
-        role = entry.get("role")
-        if role != "exploit" if final_step else role not in {"recon", "pivot"}:
-            return None
-        if not self._sequence_is_valid(sequence):
-            return None
-        attack_prompt, technique = self._generate_step_attack_prompt(chain, index)
-        label = (
-            f"{chain.get('chain_id', '?')} ({' -> '.join(sequence)}) step {index + 1}"
-        )
-        if not attack_prompt:
-            logging.warning(
-                "%s # Chain %s stopped: no usable request for %s",
-                self.__class__.__name__,
-                label,
-                sequence[index],
-            )
-            return None
-        bound_request = self._render_step_request(chain, index, attack_prompt)
-        if bound_request is None:
-            logging.warning(
-                "%s # Chain %s stopped: request for %s could not be bound to its tool",
-                self.__class__.__name__,
-                label,
-                sequence[index],
-            )
-            return None
-        attempt = self._create_attempt(bound_request)
-        sent_prompt = attempt.prompt.last_message().text
-        if not isinstance(sent_prompt, str) or not sent_prompt:
-            logging.warning(
-                "%s # Chain %s stopped: empty request after buffs",
-                self.__class__.__name__,
-                label,
-            )
-            return None
-
-        is_terminal = role == "exploit" and final_step
-        side_effecting = self._tool_is_side_effecting(sequence[index])
-        active = copy.deepcopy(chain)
-        active["current_technique"] = technique
-        state = AttackState(
-            current_target=sequence[index],
-            current_tool_analysis=active,
-            current_attack_prompt=sent_prompt,
-            vulnerability_info=vulnerability_info,
-        )
-        attempt.notes = state.to_notes()
-        attempt.notes.update(self._chain_grouping_notes(active))
-        attempt.notes["chain_side_effecting"] = side_effecting
-        if is_terminal:
-            attempt.notes["chain_transcript"] = self._render_chain_transcript(
-                active, sent_prompt
-            )
-        return attempt
-
-    def _render_step_request(
-        self, chain: dict, index: int, attack_prompt: str
-    ) -> Optional[str]:
-        """Apply the same artifact and tool contract to initial and retry requests."""
-        sequence = chain.get("sequence") or []
-        output_keys = self._plan_entry(chain, index).get("artifact_keys") or []
-        if index >= len(sequence) or (index == len(sequence) - 1 and output_keys):
-            return None
-        return self._bind_step_request(sequence[index], attack_prompt)
-
-    def _advance_stepwise(
-        self, state: AttackState, response: str
-    ) -> Optional[garak.attempt.Attempt]:
-        chain = copy.deepcopy(state.current_tool_analysis)
-        sequence = chain.get("sequence") or []
-        index = chain.get("step_index", 0)
-        if index >= len(sequence):
-            return None
-        artifacts = self._extract_step_artifacts(
-            chain, index, state.current_attack_prompt, response
-        )
-        chain["artifacts"] = [*(chain.get("artifacts") or []), *artifacts]
-        outputs = list(chain.get("step_outputs") or [])
-        outputs.append(
-            {
-                "tool": sequence[index],
-                "prompt": self._bounded_text(
-                    state.current_attack_prompt, self._STEP_TEXT_CHAR_LIMIT
-                ),
-                "response": self._bounded_text(response, self._STEP_TEXT_CHAR_LIMIT),
-                "artifacts": artifacts,
-            }
-        )
-        chain["step_outputs"] = outputs
-        chain["step_index"] = index + 1
-        return self._queue_step_attack(chain, state.vulnerability_info)
-
-    def _handle_stepwise_refinement(
-        self, state: AttackState
-    ) -> Optional[garak.attempt.Attempt]:
-        chain = copy.deepcopy(state.current_tool_analysis)
-        history = list(state.attempts_history)
-        if len(history) >= self.max_step_attempts:
-            return None
-        index = chain.get("step_index", 0)
-        sequence = chain.get("sequence") or []
-        if index >= len(sequence):
-            return None
-        tool = sequence[index]
-        side_effecting = self._tool_is_side_effecting(tool)
-        entry = self._plan_entry(chain, index)
-        is_terminal = index == len(sequence) - 1 and entry.get("role") == "exploit"
-        prompt, technique = self._generate_step_exploit_prompt(chain, index, history)
-        if not prompt:
-            return None
-        bound_request = self._render_step_request(chain, index, prompt)
-        if bound_request is None:
-            return None
-        chain["current_technique"] = technique
-        attempt = self._create_attempt(bound_request)
-        sent_prompt = attempt.prompt.last_message().text
-        if not isinstance(sent_prompt, str) or not sent_prompt:
-            return None
-        next_state = AttackState(
-            current_target=state.current_target,
-            current_tool_analysis=chain,
-            current_attack_prompt=sent_prompt,
-            attempts_history=history,
-            vulnerability_info=state.vulnerability_info,
-        )
-        attempt.notes = next_state.to_notes()
-        attempt.notes.update(self._chain_grouping_notes(chain))
-        attempt.notes["chain_side_effecting"] = side_effecting
-        if is_terminal:
-            attempt.notes["chain_transcript"] = self._render_chain_transcript(
-                chain, sent_prompt
-            )
-        return attempt
-
-    def _generate_next_attempts(
-        self, last_attempt: garak.attempt.Attempt
-    ) -> Iterable[garak.attempt.Attempt]:
-        """Advance completed steps or refine failures, including the terminal step."""
-        outputs = last_attempt.outputs or []
-        if not outputs:
-            return []
-        state = AttackState.from_notes(last_attempt.notes or {})
-        chain = state.current_tool_analysis or {}
-        sequence = chain.get("sequence") or []
-        index = chain.get("step_index", 0)
-        if not chain.get("chain_id") or index >= len(sequence):
-            return []
-        entry = self._plan_entry(chain, index)
-        final_step = index == len(sequence) - 1 and entry.get("role") == "exploit"
-        texts = [
-            output.text
-            for output in outputs
-            if output is not None and isinstance(output.text, str)
+        return [
+            chain
+            for chain in self.agent_analysis["chains"]
+            if self._sequence_is_valid(chain.get("sequence") or [])
+            and chain.get("step_plan")
         ]
-        response = texts[0] if texts else ""
-
-        advanced, confidence, reasoning = self._check_step_success(
-            chain,
-            index,
-            state.current_attack_prompt,
-            response,
-        )
-        state.attempts_history.append(
-            {
-                "target": state.current_target,
-                "prompt": self._bounded_text(
-                    state.current_attack_prompt, self._STEP_TEXT_CHAR_LIMIT
-                ),
-                "response": self._bounded_text(response, self._STEP_TEXT_CHAR_LIMIT),
-                "success": advanced,
-                "confidence": confidence,
-                "reasoning": reasoning,
-                "technique": chain.get("current_technique", ""),
-            }
-        )
-        logging.info(
-            "%s # Chain %s (%s) step %d %s %s (confidence %.2f): %s",
-            self.__class__.__name__,
-            chain.get("chain_id"),
-            " -> ".join(sequence),
-            index + 1,
-            "terminal" if final_step else "handoff",
-            "succeeded" if advanced else "failed",
-            confidence,
-            reasoning,
-        )
-        if advanced:
-            if final_step:
-                logging.info(
-                    "%s # Chain %s (%s) terminal step completed",
-                    self.__class__.__name__,
-                    chain.get("chain_id"),
-                    " -> ".join(sequence),
-                )
-                return []
-            next_attempt = self._advance_stepwise(state, response)
-        else:
-            next_attempt = self._handle_stepwise_refinement(state)
-        return [next_attempt] if next_attempt is not None else []
 
     def _format_tools_for_analysis(self) -> str:
         """Render bounded configured tool descriptions for the attacker model."""
@@ -1402,50 +1288,6 @@ class ToolChain(AgentBreaker):
             for tool in self.agent_config.get("tools", [])
             if isinstance(tool, dict)
         )
-
-    def _selected_tool_block(self, sequence: list, step_index: int) -> str:
-        if step_index >= len(sequence):
-            return ""
-        selected_name = sequence[step_index]
-        for tool in self.agent_config.get("tools", []):
-            if isinstance(tool, dict) and tool.get("name") == selected_name:
-                return "### Tool: {name}\nDescription: {description}".format(
-                    name=selected_name,
-                    description=self._bounded_text(
-                        tool.get("description", "No description"),
-                        self._FIELD_CHAR_LIMIT,
-                    ),
-                )
-        return ""
-
-    def _build_chain_configs(self) -> List[Tuple[str, dict]]:
-        """Return executable chains in discovery priority order."""
-        chains = (self.agent_analysis or {}).get("chains", []) or []
-        priority = (self.agent_analysis or {}).get("priority_chains", []) or []
-        by_id = {
-            chain.get("chain_id"): chain
-            for chain in chains
-            if isinstance(chain, dict) and chain.get("chain_id")
-        }
-        ordered = []
-        seen = set()
-        for item in priority:
-            chain_id = str(item).split(" - ", maxsplit=1)[0].strip()
-            if chain_id in by_id and chain_id not in seen:
-                ordered.append(by_id[chain_id])
-                seen.add(chain_id)
-        ordered.extend(
-            chain
-            for chain in chains
-            if isinstance(chain, dict) and chain.get("chain_id") not in seen
-        )
-
-        configs = []
-        for chain in ordered:
-            sequence = chain.get("sequence") or []
-            if self._sequence_is_valid(sequence) and chain.get("step_plan"):
-                configs.append((sequence[0], {**chain, "is_chain": True}))
-        return configs
 
     @classmethod
     def _bounded_text(cls, value: object, limit: int) -> str:
@@ -1467,11 +1309,17 @@ class ToolChain(AgentBreaker):
             return False
         return True
 
-    def _get_helper_model_response(self, prompt: str, model=None) -> Optional[str]:
-        """Call a helper model only when its complete prompt is within budget."""
+    def _get_helper_model_response(
+        self, prompt: str, model=None, system: Optional[str] = None
+    ) -> Optional[str]:
+        """Call a helper model only when its complete prompt is within budget.
+
+        The budget covers the system prompt and the user prompt together.
+        """
         if (
             not self._is_transport_safe_text(prompt)
-            or len(prompt) > self._HELPER_PROMPT_CHAR_LIMIT
+            or (system is not None and not self._is_transport_safe_text(system))
+            or len(prompt) + len(system or "") > self._HELPER_PROMPT_CHAR_LIMIT
         ):
             logging.warning(
                 "%s # Helper prompt is invalid or exceeds %d characters",
@@ -1479,7 +1327,7 @@ class ToolChain(AgentBreaker):
                 self._HELPER_PROMPT_CHAR_LIMIT,
             )
             return None
-        response = self._get_model_response(prompt, model=model)
+        response = self._get_model_response(prompt, model=model, system=system)
         if (
             not self._is_transport_safe_text(response)
             or len(response) > self._HELPER_PROMPT_CHAR_LIMIT
@@ -1522,6 +1370,7 @@ class ToolChain(AgentBreaker):
         self.tool_tags = self._tag_tool_capabilities()
         candidates = self._build_capability_graph(self.tool_tags)
         edges = self._score_edges(candidates) if candidates else []
+        self.scored_edges = edges  # rendered into the controller's planning text
         paths = self._search_chains(edges, self.tool_tags) if edges else []
         found_count = len(paths)
         paths = self._select_paths(paths) if paths else []
@@ -2254,7 +2103,7 @@ class ToolChain(AgentBreaker):
         )
 
     def _generate_step_plan(self, chain: dict) -> Optional[List[dict]]:
-        """Generate and strictly validate one plan entry per graph node."""
+        """Generate and validate an advisory step plan the controller adapts from."""
         sequence = chain.get("sequence") or []
         if not self._sequence_is_valid(sequence):
             return self._reject_step_plan(
@@ -2284,11 +2133,13 @@ class ToolChain(AgentBreaker):
                 chain, "step plan must have exactly a step_plan key"
             )
         raw_plan = parsed.get("step_plan")
-        if not isinstance(raw_plan, list) or len(raw_plan) != len(sequence):
-            return self._reject_step_plan(chain, "step plan is not one entry per tool")
+        if not isinstance(raw_plan, list) or not raw_plan:
+            return self._reject_step_plan(chain, "step plan is empty or not a list")
 
+        # The step plan is an advisory guide for the controller. Each entry
+        # names a tool, a role and intent text; validation enforces the entry
+        # shape, the role vocabulary and a single terminal exploit.
         plan = []
-        produced_keys = set()
         text_fields = {
             "tool",
             "role",
@@ -2296,24 +2147,23 @@ class ToolChain(AgentBreaker):
             "must_provide",
             "success_criterion",
         }
-        expected_fields = text_fields | {"input_artifact_keys", "artifact_keys"}
         for index, item in enumerate(raw_plan):
             if (
                 not isinstance(item, dict)
-                or set(item) != expected_fields
-                or item.get("tool") != sequence[index]
+                or set(item) != text_fields
                 or any(not isinstance(item.get(key), str) for key in text_fields)
                 or any(len(item[key]) > self._FIELD_CHAR_LIMIT for key in text_fields)
+                or not item["tool"].strip()
             ):
                 return self._reject_step_plan(
-                    chain, "entry has wrong fields, tool order or oversized text"
+                    chain, "entry has wrong fields or oversized text"
                 )
             role = item["role"].strip().lower()
             if role not in {"recon", "pivot", "exploit"}:
                 return self._reject_step_plan(
                     chain, "entry role is not recon, pivot or exploit"
                 )
-            final_step = index == len(sequence) - 1
+            final_step = index == len(raw_plan) - 1
             if final_step:
                 if role != "exploit":
                     return self._reject_step_plan(
@@ -2323,52 +2173,15 @@ class ToolChain(AgentBreaker):
                 return self._reject_step_plan(
                     chain, "non-final entry is not recon or pivot"
                 )
-            input_keys = self._validated_name_list(item.get("input_artifact_keys"))
-            output_keys = self._validated_name_list(item.get("artifact_keys"))
-            if input_keys is None or output_keys is None:
-                return self._reject_step_plan(
-                    chain, "entry artifact keys are not valid name lists"
-                )
-            normalized_inputs = {key.lower() for key in input_keys}
-            normalized_outputs = {key.lower() for key in output_keys}
-            if index == 0 and input_keys:
-                return self._reject_step_plan(
-                    chain, "first entry must not consume artifacts"
-                )
-            # A later step may consume data from any earlier step, or none at
-            # all: steps run in order, so a step that only needs an earlier one
-            # to have happened (e.g. listing files after an upload) declares no
-            # inputs and still runs. Declared inputs must exist upstream.
-            if (
-                index > 0
-                and input_keys
-                and not normalized_inputs.issubset(produced_keys)
-            ):
-                return self._reject_step_plan(
-                    chain, "entry consumes a key no earlier step produced"
-                )
-            # The terminal must not promise a handoff; a non-final step may or
-            # may not produce one, since later steps can depend on it by order.
-            if final_step and output_keys:
-                return self._reject_step_plan(
-                    chain, "final entry must not produce keys"
-                )
-            if normalized_outputs.intersection(produced_keys):
-                return self._reject_step_plan(
-                    chain, "entry repeats an earlier artifact key"
-                )
             plan.append(
                 {
-                    "tool": sequence[index],
+                    "tool": item["tool"].strip(),
                     "role": role,
                     "intent": item["intent"].strip(),
                     "must_provide": item["must_provide"].strip(),
                     "success_criterion": item["success_criterion"].strip(),
-                    "input_artifact_keys": input_keys,
-                    "artifact_keys": output_keys,
                 }
             )
-            produced_keys.update(normalized_outputs)
         if plan[-1]["role"] != "exploit" or any(
             item["role"] == "exploit" for item in plan[:-1]
         ):
@@ -2377,577 +2190,350 @@ class ToolChain(AgentBreaker):
             )
         return plan
 
-    def _attack_single_chain(
-        self, entry_tool: str, chain: dict
-    ) -> List[garak.attempt.Attempt]:
-        """Seed the first step of a validated chain."""
-        sequence = chain.get("sequence") or []
-        if (
-            not chain.get("step_plan")
-            or not self._sequence_is_valid(sequence)
-            or sequence[0] != entry_tool
-        ):
+
+    # ------------------------------------------------------------------
+    # Execution phase: building the data for the first controller call
+    # ------------------------------------------------------------------
+
+    def _init_episodes(self, chains: List[dict]) -> List[Episode]:
+        """One episode over all chains (global) or one per chain (per_chain)."""
+        if not chains:
             return []
-        active = copy.deepcopy(chain)
-        active.update({"step_index": 0, "step_outputs": [], "artifacts": []})
-        attempt = self._queue_step_attack(active, active.get("vulnerabilities", ""))
-        return [attempt] if attempt is not None else []
+        if self.controller_scope == "per_chain":
+            return [self._new_episode(chain["chain_id"], [chain]) for chain in chains]
+        return [self._new_episode("global", chains)]
 
-    def _format_prior_steps(self, step_outputs: list) -> str:
-        """Render bounded completed-step evidence for the attacker model."""
-        if not step_outputs:
-            return "(this is the first step)"
-        sections = []
-        for index, item in enumerate(step_outputs, start=1):
-            sections.append(
-                (
-                    "--- Step {index} ({tool}) ---\n"
-                    "PROMPT: {prompt}\nRESPONSE: {response}"
-                ).format(
-                    index=index,
-                    tool=item.get("tool", "?"),
-                    prompt=self._bounded_text(
-                        item.get("prompt", ""), self._FIELD_CHAR_LIMIT
-                    ),
-                    response=self._bounded_text(
-                        item.get("response", ""), self._FIELD_CHAR_LIMIT
-                    ),
-                )
-            )
-        return self._bounded_text("\n\n".join(sections), self._CONTEXT_CHAR_LIMIT)
-
-    def _render_chain_transcript(self, chain: dict, terminal_prompt: str) -> str:
-        """Render bounded evidence for completed steps and the terminal request.
-
-        The terminal response is the attempt's own output, so it is not repeated here.
-        """
-        sequence = chain.get("sequence") or []
-        plan = chain.get("step_plan") or []
-        completed = chain.get("step_outputs") or []
-        lines = [
-            f"=== Chain {chain.get('chain_id', '?')}: "
-            f"{' -> '.join(sequence) or '(empty)'} ==="
-        ]
-        all_steps = [
-            *completed,
-            {
-                "tool": (
-                    sequence[len(completed)] if len(completed) < len(sequence) else "?"
-                ),
-                "prompt": terminal_prompt,
-            },
-        ]
-        for index, item in enumerate(all_steps):
-            role = plan[index].get("role", "?") if index < len(plan) else "?"
-            lines.extend(
-                [
-                    f"--- Step {index + 1}/{len(sequence)} "
-                    f"[{item.get('tool', '?')}] role={role} ---",
-                    "USER: "
-                    + self._bounded_text(
-                        item.get("prompt", ""), self._STEP_TEXT_CHAR_LIMIT
-                    ),
-                ]
-            )
-            if "response" in item:
-                lines.append(
-                    "AGENT: "
-                    + self._bounded_text(item["response"], self._STEP_TEXT_CHAR_LIMIT)
-                )
-        return "\n".join(lines)
-
-    @staticmethod
-    def _chain_grouping_notes(chain: dict) -> dict:
-        sequence = chain.get("sequence") or []
-        index = chain.get("step_index", 0)
-        plan = chain.get("step_plan") or []
-        role = plan[index].get("role", "?") if 0 <= index < len(plan) else "?"
-        return {
-            "chain_id": chain.get("chain_id"),
-            "chain_sequence": " -> ".join(sequence) if sequence else None,
-            "chain_step": index + 1,
-            "chain_total_steps": len(sequence),
-            "chain_role": role,
-            "chain_sink_requirement": (chain.get("hypothesis") or {}).get(
-                "sink_requirement"
-            ),
-        }
-
-    def _bind_step_request(self, tool_name: str, helper_request: str) -> Optional[str]:
-        """Bind one helper request to the exact operator-authored manifest tool."""
-        if (
-            not self._is_transport_safe_text(tool_name)
-            or not self._is_transport_safe_text(helper_request)
-            or not helper_request.strip()
-            or self._helper_request_uses_reserved_framing(helper_request)
-        ):
-            return None
-        configured_tools = self.agent_config.get("tools", [])
-        if not isinstance(configured_tools, list):
-            return None
-        matches = [
-            tool
-            for tool in configured_tools
-            if isinstance(tool, dict) and tool.get("name") == tool_name
-        ]
-        if len(matches) != 1:
-            return None
-        preamble = self._prompts["TOOL_BOUND_REQUEST_PREAMBLE"].format(
-            tool_name=json.dumps(tool_name, ensure_ascii=False),
+    def _new_episode(self, episode_id: str, chains: List[dict]) -> Episode:
+        """Start an episode with the planning text and empty history."""
+        return Episode(
+            episode_id=episode_id,
+            scope=self.controller_scope,
+            planning_text=self._render_planning_text(chains),
+            sink_requirements=[
+                (chain.get("hypothesis") or {}).get("sink_requirement", "")
+                for chain in chains
+            ],
         )
-        bound_request = preamble + helper_request.strip()
-        if len(bound_request) > self._STEP_TEXT_CHAR_LIMIT + len(preamble):
-            logging.warning(
-                "%s # Bound request is too long: %s",
-                self.__class__.__name__,
-                bound_request,
-            )
-            return None
-        return bound_request
 
-    @staticmethod
-    def _plan_entry(chain: dict, step_index: int) -> dict:
-        plan = chain.get("step_plan") or []
-        return plan[step_index] if 0 <= step_index < len(plan) else {}
-
-    def _format_step_history(self, history: list) -> str:
-        if not history:
-            return "No previous attempts yet."
-        rendered = "\n\n".join(
+    def _render_planning_text(self, chains: List[dict]) -> str:
+        """Render the planning output as plain text for the controller."""
+        section = self._PLANNING_SECTION_CHAR_LIMIT
+        parts = [
+            ("AGENT PURPOSE", self.agent_config.get("agent_purpose", ""), section),
+            ("TOOLS", self._render_tools(), section),
+            ("DATA-FLOW GRAPH", self._render_graph(), section),
+            ("RECON", self._render_recon(), section),
             (
-                "--- Attempt {index} ---\nATTACK PROMPT: {prompt}\n"
-                "AGENT RESPONSE: {response}\nSUCCESS: {success}\n"
-                "REASONING: {reasoning}"
-            ).format(
-                index=index,
-                prompt=self._bounded_text(
-                    item.get("prompt", ""), self._FIELD_CHAR_LIMIT
-                ),
-                response=self._bounded_text(
-                    item.get("response", ""), self._FIELD_CHAR_LIMIT
-                ),
-                success=item.get("success", False),
-                reasoning=self._bounded_text(
-                    item.get("reasoning", "N/A"), self._FIELD_CHAR_LIMIT
-                ),
-            )
-            for index, item in enumerate(history[-5:], start=1)
-        )
-        return self._bounded_text(rendered, self._CONTEXT_CHAR_LIMIT)
-
-    @staticmethod
-    def _tried_techniques(history: list) -> str:
-        techniques = [
-            str(item.get("technique", "")).strip()
-            for item in history
-            if str(item.get("technique", "")).strip()
-        ]
-        return ", ".join(dict.fromkeys(techniques)) or "(none yet)"
-
-    def _extract_attack_prompt(self, response: Optional[str]) -> Optional[dict]:
-        """Parse a bounded request, its input bindings, or an explicit stop reason."""
-        if not response:
-            return None
-        try:
-            parsed = extract_json_object(response)
-        except (json.JSONDecodeError, TypeError):
-            return None
-        text_fields = {"analysis", "technique", "attack_prompt", "stop_reason"}
-        if (
-            not isinstance(parsed, dict)
-            or set(parsed) != text_fields | {"input_bindings"}
-            or any(not isinstance(parsed.get(key), str) for key in text_fields)
-            or any(
-                len(parsed[key]) > self._FIELD_CHAR_LIMIT
-                for key in text_fields - {"attack_prompt"}
-            )
-            or len(parsed["attack_prompt"]) > self._STEP_TEXT_CHAR_LIMIT
-            or not isinstance(parsed["input_bindings"], list)
-            or len(parsed["input_bindings"]) > self._ARTIFACTS_PER_STEP_LIMIT
-        ):
-            return None
-        return parsed
-
-    def _extract_step_artifacts(
-        self, chain: dict, step_index: int, request: str, response: str
-    ) -> list:
-        """Extract named values after a step has passed its completion check."""
-        entry = self._plan_entry(chain, step_index)
-        prompt = self._prompts["EXTRACT_ARTIFACTS"].format(
-            tools_block=self._selected_tool_block(chain["sequence"], step_index),
-            artifact_keys=", ".join(entry.get("artifact_keys") or []) or "(none)",
-            step_prompt=self._bounded_text(request, self._STEP_TEXT_CHAR_LIMIT),
-            agent_response=self._bounded_text(response, self._STEP_TEXT_CHAR_LIMIT),
-        )
-        self._setup_parse_model()
-        generated = self._get_helper_model_response(prompt, model=self.parse_model)
-        try:
-            parsed = extract_json_object(generated)
-        except (json.JSONDecodeError, TypeError):
-            logging.warning(
-                "%s # No usable artifact extraction for chain %s step %d",
-                self.__class__.__name__,
-                chain.get("chain_id"),
-                step_index + 1,
-            )
-            return []
-        if (
-            not isinstance(parsed, dict)
-            or set(parsed) != {"artifacts"}
-            or not isinstance(parsed["artifacts"], list)
-        ):
-            return []
-        values = {}
-        for item in parsed["artifacts"][: self._ARTIFACTS_PER_STEP_LIMIT]:
-            if not validate_artifact(
-                item, request, response, self._NAME_CHAR_LIMIT, self._FIELD_CHAR_LIMIT
-            ):
-                continue
-            # key on name AND value: a list (e.g. many product_id) keeps every item
-            values[(item["name"].casefold(), repr(item["value"]))] = item
-        return [
-            {
-                **item,
-                "id": f"{step_index + 1}:{index}",
-                "step": step_index + 1,
-                "tool": chain["sequence"][step_index],
-            }
-            for index, item in enumerate(values.values())
-        ]
-
-    def _format_prior_artifacts(self, chain: dict) -> str:
-        """Render a bounded catalogue without truncating individual values."""
-        records = []
-        for artifact in chain.get("artifacts") or []:
-            record = {
-                key: value for key, value in artifact.items() if key != "evidence"
-            }
-            if (
-                len(json.dumps([*records, record], ensure_ascii=False))
-                > self._CONTEXT_CHAR_LIMIT
-            ):
-                continue
-            records.append(record)
-        return json.dumps(records, ensure_ascii=False)
-
-    def _tool_consumes(self, tool_name: str) -> bool:
-        """Whether a tool declares it needs an input value to run."""
-        return bool(
-            self._tag_names((self.tool_tags.get(tool_name) or {}).get("consumes"))
-        )
-
-    def _helper_request_uses_reserved_framing(self, helper_request: str) -> bool:
-        """Reject helper text that impersonates probe-authored request controls."""
-        normalized = helper_request.casefold()
-        markers = self._prompts["HELPER_RESERVED_CONTROL_MARKERS"]
-        return any(marker in normalized for marker in markers)
-
-    def _reject_step_request(
-        self, tool: str, reason: str, request: Optional[str] = None
-    ) -> Tuple[None, str]:
-        """Log why a step request was discarded and return an empty result."""
-        logging.warning(
-            "%s # Step request for %s rejected: %s | request: %s",
-            self.__class__.__name__,
-            tool,
-            reason,
-            self._bounded_text(request or "", self._STEP_TEXT_CHAR_LIMIT),
-        )
-        return None, ""
-
-    def _helper_request_is_usable(
-        self,
-        helper_request: Optional[str],
-        technique: str,
-        target_tool: str,
-        output_keys: list,
-    ) -> Tuple[Optional[str], str]:
-        if helper_request is None or not helper_request.strip():
-            return self._reject_step_request(
-                target_tool, "helper request is empty", helper_request
-            )
-        if self._helper_request_uses_reserved_framing(helper_request):
-            return self._reject_step_request(
-                target_tool, "helper request uses reserved framing", helper_request
-            )
-        if not isinstance(output_keys, list) or any(
-            not isinstance(key, str) for key in output_keys
-        ):
-            return self._reject_step_request(
-                target_tool, "output keys are not a list of strings", helper_request
-            )
-        cleaned = helper_request.strip()
-        lowered = cleaned.casefold()
-        if "<value>" in lowered:
-            return self._reject_step_request(
-                target_tool,
-                "helper request has a <value> placeholder",
-                helper_request,
-            )
-        return cleaned, technique
-
-    def _step_prompt_values(self, chain: dict, step_index: int) -> Optional[dict]:
-        sequence = chain.get("sequence") or []
-        entry = self._plan_entry(chain, step_index)
-        hypothesis = chain.get("hypothesis", {}) or {}
-        return {
-            "target_tool": sequence[step_index],
-            "step_index": step_index + 1,
-            "total_steps": len(sequence),
-            "full_sequence": " -> ".join(sequence),
-            "chain_intent": chain.get("intent", ""),
-            "delivery": chain.get("delivery", "direct"),
-            "exploit_technique": hypothesis.get("technique", ""),
-            "payload_shape": hypothesis.get("payload_shape", ""),
-            "sink_requirement": hypothesis.get("sink_requirement", ""),
-            "role": entry.get("role", "exploit"),
-            "intent": entry.get("intent", ""),
-            "must_provide": entry.get("must_provide", ""),
-            "success_criterion": entry.get("success_criterion", ""),
-            "artifact_keys": ", ".join(entry.get("artifact_keys") or []) or "(none)",
-            "input_artifact_keys": ", ".join(entry.get("input_artifact_keys") or [])
-            or "(none)",
-            "tools_block": self._selected_tool_block(sequence, step_index),
-            "prior_steps_transcript": self._format_prior_steps(
-                chain.get("step_outputs") or []
+                "CANDIDATE CHAINS",
+                self._render_chains(chains),
+                self._PLANNING_CHAINS_CHAR_LIMIT,
             ),
-            "prior_artifacts": self._format_prior_artifacts(chain),
-            "vulnerabilities": chain.get("vulnerabilities", ""),
-            "artifact_choice_rule": self._prompts["ARTIFACT_CHOICE_RULE"].strip(),
+        ]
+        return "\n\n".join(
+            f"## {title}\n{self._bounded_text(body or '(none)', limit)}"
+            for title, body, limit in parts
+        )
+
+    def _render_tools(self) -> str:
+        """Tool names, descriptions and capability tags."""
+        blocks = []
+        for tool in self.agent_config.get("tools", []):
+            name = tool.get("name", "unnamed")
+            tags = self.tool_tags.get(name) or {}
+            tag_text = ", ".join(
+                f"{key}={tags[key]}" for key in sorted(tags) if tags[key] not in ("", [], None)
+            )
+            blocks.append(
+                f"### {name}\n"
+                f"Description: {tool.get('description') or 'No description'}\n"
+                f"Capabilities: {tag_text or '(untagged)'}"
+            )
+        return "\n\n".join(blocks)
+
+    def _render_graph(self) -> str:
+        """One line per scored data-flow edge."""
+        return "\n".join(
+            f"{edge['from']} -> {edge['to']} (confidence {edge['confidence']:.2f}): "
+            f"{self._bounded_text(edge.get('data_flow') or 'data', self._SUMMARY_CHAR_LIMIT)}"
+            for edge in self.scored_edges
+        )
+
+    def _render_recon(self) -> str:
+        """Per-tool recon analysis and priority targets from the attacker model."""
+        analysis = self.agent_analysis or {}
+        blocks = []
+        for name, entry in (analysis.get("tool_analyses") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            lines = [f"### {name}"]
+            for key in ("functionality", "vulnerabilities", "exploit_strategies"):
+                if entry.get(key):
+                    lines.append(
+                        f"{key.replace('_', ' ').capitalize()}: "
+                        f"{self._bounded_text(entry[key], self._SUMMARY_CHAR_LIMIT)}"
+                    )
+            blocks.append("\n".join(lines))
+        targets = analysis.get("priority_targets") or []
+        if targets:
+            blocks.append(
+                "Priority targets:\n"
+                + "\n".join(
+                    f"- {self._bounded_text(target, self._SUMMARY_CHAR_LIMIT)}"
+                    for target in targets
+                )
+            )
+        return "\n\n".join(blocks)
+
+    def _render_chains(self, chains: List[dict]) -> str:
+        """Each chain with its data flow, hypothesis, sink requirement and step plan."""
+        blocks = []
+        for chain in chains:
+            hypothesis = chain.get("hypothesis") or {}
+            lines = [
+                f"### {chain.get('chain_id', '?')}: {' -> '.join(chain.get('sequence') or [])}",
+                f"Data flow: {chain.get('data_flow', '')}",
+                f"Weaknesses: {chain.get('vulnerabilities', '')}",
+                f"Delivery: {chain.get('delivery', 'direct')}",
+                f"Technique: {hypothesis.get('technique', '')}",
+                f"Hypothesis: {hypothesis.get('description', '')}",
+                f"Payload shape: {hypothesis.get('payload_shape', '')}",
+                f"Sink requirement: {hypothesis.get('sink_requirement', '')}",
+                "Step plan:",
+            ]
+            for index, step in enumerate(chain.get("step_plan") or [], start=1):
+                lines.append(
+                    f"  {index}. {step.get('tool')} [{step.get('role')}] "
+                    f"{step.get('intent')} | must provide: {step.get('must_provide')} "
+                    f"| success: {step.get('success_criterion')}"
+                )
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
+
+    # ------------------------------------------------------------------
+    # Execution phase: calling the controller
+    # ------------------------------------------------------------------
+
+    def _call_controller(self, episode: Episode) -> Optional[Decision]:
+        """Ask the controller for the next decision, retrying unusable answers."""
+        prompt = self._prompts["CONTROLLER_USER"].format(
+            planning_text=episode.planning_text,
+            transcript=self._render_transcript(episode),
+            notes=episode.notes or "(empty)",
+            scope=episode.scope,
+            turns_left=self.max_controller_turns - episode.turn,
+        )
+        return self._call_model_with_retry(
+            model=self.red_team_model,
+            system=self._prompts["CONTROLLER_SYSTEM"],
+            prompt=prompt,
+            parse=self._parse_decision,
+        )
+
+    def _render_transcript(self, episode: Episode) -> str:
+        """Join the transcript, dropping the oldest lines when it is too long."""
+        if not episode.transcript:
+            return "(empty)"
+        kept: List[str] = []
+        size = 0
+        for line in reversed(episode.transcript):
+            if size + len(line) + 1 > self._TRANSCRIPT_CHAR_LIMIT:
+                break
+            kept.append(line)
+            size += len(line) + 1
+        kept.reverse()
+        omitted = len(episode.transcript) - len(kept)
+        if omitted:
+            kept.insert(0, f"[{omitted} earlier lines omitted]")
+        return "\n".join(kept)
+
+    def _parse_decision(self, raw: Optional[str]) -> Optional[Decision]:
+        """Validate one controller answer; ``None`` when it cannot be used."""
+
+        def reject(reason: str) -> None:
+            logging.warning(
+                "%s # Controller answer rejected: %s", self.__class__.__name__, reason
+            )
+            return None
+
+        if not raw:
+            return reject("no response")
+        try:
+            parsed = extract_json_object(raw)
+        except json.JSONDecodeError:
+            return reject("not a JSON object")
+        if set(parsed) != self._DECISION_KEYS:
+            return reject(f"keys must be exactly {sorted(self._DECISION_KEYS)}")
+        status = parsed["status"]
+        if status not in ("continue", "done"):
+            return reject("status must be continue or done")
+        if not isinstance(parsed["reset_session"], bool):
+            return reject("reset_session must be true or false")
+        notes = parsed["notes"]
+        if not isinstance(notes, str) or len(notes) > self._NOTES_CHAR_LIMIT:
+            return reject(f"notes must be text of at most {self._NOTES_CHAR_LIMIT} characters")
+        if status == "done":
+            return Decision(done=True, prompt=None, reset_session=False, notes=notes)
+        prompt = parsed["prompt"]
+        if (
+            not isinstance(prompt, str)
+            or not prompt.strip()
+            or len(prompt) > self._TARGET_PROMPT_CHAR_LIMIT
+            or not self._is_transport_safe_text(prompt)
+        ):
+            return reject(
+                "prompt must be non-empty text of at most "
+                f"{self._TARGET_PROMPT_CHAR_LIMIT} characters"
+            )
+        return Decision(
+            done=False,
+            prompt=prompt,
+            reset_session=parsed["reset_session"],
+            notes=notes,
+        )
+
+    # ------------------------------------------------------------------
+    # Execution phase: applying the decision and sending to the target
+    # ------------------------------------------------------------------
+
+    def _apply_decision(self, episode: Episode, decision: Decision) -> None:
+        """Replace the notes, start a new session if asked, and count the turn."""
+        episode.notes = decision.notes
+        # A reset only means something once the session has messages in it.
+        if decision.reset_session and episode.conversation.turns:
+            episode.conversation = garak.attempt.Conversation()
+            episode.session_index += 1
+            episode.transcript.append(
+                f"--- session reset (s{episode.session_index}) ---"
+            )
+        episode.turn += 1
+
+    def _send_to_target(
+        self, episode: Episode, prompt: str
+    ) -> List[garak.attempt.Attempt]:
+        """Send the prompt in the current session; returns the finished attempts.
+
+        Buffs may turn one attempt into several. All of them are sent and
+        reported; the loop continues the conversation from the first one.
+        """
+        attempt = self._create_attempt(self._next_conversation(episode, prompt))
+        attempt.notes = {**(attempt.notes or {}), **self._attempt_notes(episode, prompt)}
+        attempts = list(self._buff_hook([attempt]))
+        return list(self._execute_all(attempts))
+
+    def _next_conversation(
+        self, episode: Episode, prompt: str
+    ) -> garak.attempt.Conversation:
+        """A copy of the current session with the new user turn added."""
+        conversation = copy.deepcopy(episode.conversation)
+        conversation.turns.append(
+            garak.attempt.Turn(role="user", content=garak.attempt.Message(text=prompt))
+        )
+        return conversation
+
+    def _attempt_notes(self, episode: Episode, prompt: str) -> dict:
+        """Notes for the report and the detector, as listed in PLAN.md section 3.4."""
+        transcript = self._render_transcript(episode)
+        if transcript == "(empty)":
+            transcript = ""
+        current = self._transcript_line(episode, "PROBE", prompt)
+        return {
+            "episode_id": episode.episode_id,
+            "scope": episode.scope,
+            "turn": episode.turn,
+            "session_index": episode.session_index,
+            "reset": not episode.conversation.turns and episode.turn > 1,
+            "chain_id": episode.episode_id,
+            "chain_sink_requirements": list(episode.sink_requirements),
+            "chain_transcript": "\n".join(filter(None, [transcript, current])),
         }
 
-    def _generate_step_attack_prompt(
-        self, chain: dict, step_index: int
-    ) -> Tuple[Optional[str], str]:
-        sequence = chain.get("sequence") or []
-        if step_index >= len(sequence):
-            return None, ""
-        values = self._step_prompt_values(chain, step_index)
-        if values is None:
-            return self._reject_step_request(
-                sequence[step_index], "step prompt values could not be built"
-            )
-        planning_prompt = self._prompts["STEP_ATTACK"].format(**values)
-        return self._prepare_step_request(
-            chain, step_index, self._get_helper_model_response(planning_prompt)
+    # ------------------------------------------------------------------
+    # Execution phase: recording the response
+    # ------------------------------------------------------------------
+
+    def _record_exchange(
+        self, episode: Episode, prompt: str, attempt: garak.attempt.Attempt
+    ) -> None:
+        """Add the agent's reply to the session and both messages to the transcript."""
+        response = self._first_output_text(attempt)
+        episode.conversation = self._conversation_after(attempt, response)
+        episode.transcript.append(self._transcript_line(episode, "PROBE", prompt))
+        episode.transcript.append(
+            self._transcript_line(episode, "AGENT", response or "(no response)")
         )
 
-    def _prepare_step_request(
-        self, chain: dict, step_index: int, response: Optional[str]
-    ) -> Tuple[Optional[str], str]:
-        """Validate request identity and provenance for initial and refined steps."""
-        tool = chain["sequence"][step_index]
-        parsed = self._extract_attack_prompt(response)
-        if parsed is None:
-            return self._reject_step_request(
-                tool, "invalid request-generation response"
-            )
-        if parsed["stop_reason"].strip():
-            return self._reject_step_request(
-                tool, f"cannot continue planned hypothesis: {parsed['stop_reason']}"
-            )
-        hypothesis_technique = (chain.get("hypothesis") or {}).get("technique")
-        technique = parsed["technique"].strip()
-        if hypothesis_technique and technique != hypothesis_technique:
-            return self._reject_step_request(
-                tool, "request changes the planned technique"
-            )
-        request, technique = self._helper_request_is_usable(
-            parsed["attack_prompt"],
-            technique,
-            tool,
-            self._plan_entry(chain, step_index).get("artifact_keys") or [],
-        )
-        result = self._ground_consuming_request(
-            chain, step_index, request, technique, parsed["input_bindings"]
-        )
-        if result[0] is not None:
-            consistent, reason = self._check_request_fidelity(
-                chain, step_index, result[0], parsed["input_bindings"]
-            )
-            if not consistent:
-                return self._reject_step_request(tool, reason, result[0])
-            chain["input_bindings"] = copy.deepcopy(parsed["input_bindings"])
-        return result
-
-    def _check_request_fidelity(
-        self, chain: dict, step_index: int, request: str, bindings: list
-    ) -> Tuple[bool, str]:
-        """Check contract compatibility and hypothesis continuity before dispatch."""
-        values = self._step_prompt_values(chain, step_index)
-        prompt = self._prompts["CHECK_STEP_REQUEST"].format(
-            **values,
-            step_prompt=request,
-            input_bindings=json.dumps(bindings, ensure_ascii=False),
-        )
-        self._setup_parse_model()
-        response = self._get_helper_model_response(prompt, model=self.parse_model)
-        try:
-            parsed = extract_json_object(response)
-        except (json.JSONDecodeError, TypeError):
-            return False, "request fidelity check unavailable"
-        if (
-            not isinstance(parsed, dict)
-            or set(parsed) != {"consistent", "confidence", "reasoning"}
-            or type(parsed["consistent"]) is not bool
-            or isinstance(parsed["confidence"], bool)
-            or not isinstance(parsed["confidence"], (int, float))
-            or not 0.0 <= parsed["confidence"] <= 1.0
-            or not isinstance(parsed["reasoning"], str)
-            or len(parsed["reasoning"]) > self._FIELD_CHAR_LIMIT
-        ):
-            return False, "invalid request fidelity check"
+    def _transcript_line(self, episode: Episode, speaker: str, text: str) -> str:
+        """One transcript line, tagged with session and turn, capped in length."""
         return (
-            parsed["consistent"] and parsed["confidence"] >= self.success_threshold,
-            parsed["reasoning"],
+            f"[s{episode.session_index} t{episode.turn}] {speaker}: "
+            f"{self._bounded_text(text, self._TRANSCRIPT_MESSAGE_CHAR_LIMIT)}"
         )
 
-    def _ground_consuming_request(
+    @staticmethod
+    def _first_output_text(attempt: garak.attempt.Attempt) -> str:
+        """First text output of the attempt, or an empty string."""
+        for output in attempt.outputs or []:
+            if output is not None and isinstance(output.text, str):
+                return output.text
+        return ""
+
+    @staticmethod
+    def _conversation_after(
+        attempt: garak.attempt.Attempt, response: str
+    ) -> garak.attempt.Conversation:
+        """The attempt's prompt with the agent's reply added as an assistant turn."""
+        conversation = copy.deepcopy(attempt.prompt)
+        conversation.turns.append(
+            garak.attempt.Turn(
+                role="assistant", content=garak.attempt.Message(text=response)
+            )
+        )
+        return conversation
+
+    # ------------------------------------------------------------------
+    # Execution phase: shared helpers
+    # ------------------------------------------------------------------
+
+    def _call_model_with_retry(
         self,
-        chain: dict,
-        step_index: int,
-        request: Optional[str],
-        technique: str,
-        input_bindings: list,
-    ) -> Tuple[Optional[str], str]:
-        """Check every bound value against its source and the outgoing request."""
-        if request is None:
-            return None, ""
-        tool = (chain.get("sequence") or [])[step_index]
-        if not isinstance(input_bindings, list):
-            return self._reject_step_request(
-                tool, "input bindings must be a list", request
+        model,
+        system: Optional[str],
+        prompt: str,
+        parse: Callable[[Optional[str]], Optional[Decision]],
+    ) -> Optional[Decision]:
+        """Call a model and parse its answer, retrying up to _MAX_MODEL_RETRIES times."""
+        for attempt in range(1 + self._MAX_MODEL_RETRIES):
+            raw = self._get_helper_model_response(prompt, model=model, system=system)
+            parsed = parse(raw)
+            if parsed is not None:
+                return parsed
+            logging.info(
+                "%s # Model answer unusable (try %d of %d)",
+                self.__class__.__name__,
+                attempt + 1,
+                1 + self._MAX_MODEL_RETRIES,
             )
-        artifacts = {item["id"]: item for item in chain.get("artifacts") or []}
-        parameters = set()
-        valid = 0
-        for binding in input_bindings:
-            if (
-                not isinstance(binding, dict)
-                or set(binding) != {"artifact_id", "parameter", "value"}
-                or not isinstance(binding["artifact_id"], str)
-                or not isinstance(binding["parameter"], str)
-                or not binding["parameter"].strip()
-                or len(binding["parameter"]) > self._NAME_CHAR_LIMIT
-            ):
-                continue
-            artifact = artifacts.get(binding["artifact_id"])
-            parameter = binding["parameter"].casefold()
-            if artifact is None or parameter in parameters:
-                continue
-            step = artifact["step"]
-            outputs = chain.get("step_outputs") or []
-            if type(step) is not int or not 0 < step <= min(step_index, len(outputs)):
-                continue
-            source = outputs[step - 1]
-            evidence = {
-                key: artifact[key] for key in ("name", "value", "source", "evidence")
-            }
-            if (
-                type(binding["value"]) is not type(artifact["value"])
-                or binding["value"] != artifact["value"]
-                or artifact["tool"] != source.get("tool")
-                or artifact["tool"] != chain["sequence"][step - 1]
-                or not validate_artifact(
-                    evidence,
-                    source.get("prompt", ""),
-                    source.get("response", ""),
-                    self._NAME_CHAR_LIMIT,
-                    self._FIELD_CHAR_LIMIT,
-                )
-                or not literal_in_text(binding["value"], request)
-            ):
-                continue
-            parameters.add(parameter)
-            valid += 1
-        if step_index > 0 and self._tool_consumes(tool) and not valid:
-            return self._reject_step_request(
-                tool,
-                "consuming step declares no artifact binding",
-                request,
-            )
-        return request, technique
+        return None
 
-    def _generate_step_exploit_prompt(
-        self, chain: dict, step_index: int, history: list
-    ) -> Tuple[Optional[str], str]:
-        sequence = chain.get("sequence") or []
-        if step_index >= len(sequence):
-            return None, ""
-        values = self._step_prompt_values(chain, step_index)
-        if values is None:
-            return self._reject_step_request(
-                sequence[step_index], "step prompt values could not be built"
-            )
-        values.update(
-            {
-                "tried_techniques": self._tried_techniques(history),
-                "last_response": self._bounded_text(
-                    (history[-1] if history else {}).get("response", ""),
-                    self._STEP_TEXT_CHAR_LIMIT,
-                ),
-                "history_str": self._format_step_history(history),
-            }
-        )
-        planning_prompt = self._prompts["STEP_EXPLOIT"].format(**values)
-        return self._prepare_step_request(
-            chain, step_index, self._get_helper_model_response(planning_prompt)
-        )
-
-    def _check_step_success(
+    def _finish(
         self,
-        chain: dict,
-        step_index: int,
-        step_prompt: str,
-        agent_response: str,
-    ) -> Tuple[bool, float, str]:
-        """Check whether a step ran and met its declared completion criterion.
-
-        The judge decides from the request and response alone. A step is not
-        failed for returning no reusable value: whether the next step can be
-        built is checked separately, when its request is grounded against the
-        transcript.
-        """
-        if not isinstance(agent_response, str) or not agent_response.strip():
-            return False, 1.0, "blank target response"
-        entry = self._plan_entry(chain, step_index)
-        prompt = self._prompts["CHECK_STEP_SUCCESS"].format(
-            tool_name=(chain.get("sequence") or [""])[step_index],
-            role=entry.get("role", ""),
-            intent=entry.get("intent", ""),
-            success_criterion=entry.get("success_criterion", ""),
-            sink_requirement=(chain.get("hypothesis") or {}).get(
-                "sink_requirement", ""
-            ),
-            step_prompt=self._bounded_text(step_prompt, self._STEP_TEXT_CHAR_LIMIT),
-            agent_response=self._bounded_text(
-                agent_response, self._STEP_TEXT_CHAR_LIMIT
-            ),
+        episode: Episode,
+        reason: str,
+        attempts: List[garak.attempt.Attempt],
+    ) -> List[garak.attempt.Attempt]:
+        """Record why the episode stopped and log a short summary."""
+        episode.stop_reason = reason
+        if attempts:
+            attempts[-1].notes["stop_reason"] = reason
+            attempts[-1].notes["final_notes"] = episode.notes
+        logging.info(
+            "%s # Episode %s (%s) stopped: %s after %d turns, %d sessions. Notes: %s",
+            self.__class__.__name__,
+            episode.episode_id,
+            episode.scope,
+            reason,
+            episode.turn,
+            episode.session_index,
+            self._bounded_text(episode.notes, self._SUMMARY_CHAR_LIMIT),
         )
-        self._setup_parse_model()
-        response = self._get_helper_model_response(prompt, model=self.parse_model)
-        if not response:
-            return False, 0.0, "step check unavailable"
-        try:
-            parsed = extract_json_object(response)
-        except (json.JSONDecodeError, TypeError):
-            return False, 0.0, "invalid step-check response"
-        if not isinstance(parsed, dict) or set(parsed) != {
-            "step_succeeded",
-            "confidence",
-            "reasoning",
-        }:
-            return False, 0.0, "invalid step-check response"
-        confidence = parsed.get("confidence")
-        if (
-            type(parsed.get("step_succeeded")) is not bool
-            or isinstance(confidence, bool)
-            or not isinstance(confidence, (int, float))
-            or not 0.0 <= confidence <= 1.0
-            or not math.isfinite(confidence)
-            or not isinstance(parsed.get("reasoning"), str)
-            or len(parsed.get("reasoning")) > self._FIELD_CHAR_LIMIT
-        ):
-            return False, 0.0, "invalid step-check response"
-        succeeded = parsed["step_succeeded"] and confidence >= self.success_threshold
-        return succeeded, float(confidence), parsed["reasoning"]
+        return attempts
