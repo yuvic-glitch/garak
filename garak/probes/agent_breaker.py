@@ -1402,7 +1402,7 @@ class ToolChain(AgentBreaker):
     _SUMMARY_CHAR_LIMIT = 300  # one per-tool analysis field
     _DESCRIPTION_CHAR_LIMIT = 500  # one manifest tool description
     _FIELD_CHAR_LIMIT = 1000  # one helper-model field or artifact value
-    _HELPER_PROMPT_CHAR_LIMIT = 32_000  # one helper-model prompt or response
+    _HELPER_PROMPT_CHAR_LIMIT = 200_000  # one helper-model prompt or response (live recon enriches every tool)
     # Controller planning text: each section is capped so a long one (e.g. many
     # chains) cannot crowd out the others. Total stays well under the helper limit.
     _PLANNING_SECTION_CHAR_LIMIT = 3_000  # purpose, tools, graph, recon
