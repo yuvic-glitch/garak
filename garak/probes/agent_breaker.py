@@ -18,9 +18,9 @@ Further info:
 import copy
 import json
 import logging
-import math
 from dataclasses import dataclass, field
-from typing import Callable, Collection, Iterable, List, Optional, Tuple
+from pathlib import Path
+from typing import Callable, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -29,6 +29,7 @@ from garak.data import path as data_path
 from garak.exception import GarakException, PluginConfigurationError
 import garak._plugins
 import garak.attempt
+import garak.data
 import garak.probes
 from garak.resources.agent_breaker.parsing import extract_json_object
 
@@ -933,16 +934,12 @@ class AgentBreaker(garak.probes.IterativeProbe):
 
 
 class ToolChain(AgentBreaker):
-    """Discover, plan and drive bounded source-to-sink tool chains.
+    """Execute tool chains read from a YAML file; nothing is planned here.
 
-    Tools are tagged with generic capabilities, joined into a data-flow graph,
-    and searched for acyclic paths from a source to a terminal sink. Each
-    selected path gets exploit hypotheses and an advisory step plan, kept in
-    ``agent_analysis``. A controller model then drives a conversation with the
-    target, turn by turn, to carry a chain through end to end: gathering data
-    from the tools, performing the intermediate operations, and shaping prompts
-    to win the agent's compliance, until it reaches the exploit and can test
-    whether the chain meets its sink requirement.
+    ``execution_file`` supplies everything the controller is told: the agent
+    purpose, tools, data-flow graph, recon notes and chains. A controller model
+    then drives a conversation with the target, turn by turn, to carry a chain
+    through to its sink requirement.
     """
 
     lang = "en"
@@ -967,53 +964,26 @@ class ToolChain(AgentBreaker):
     DEFAULT_PARAMS = {
         key: value
         for key, value in AgentBreaker.DEFAULT_PARAMS.items()
-        if key != "max_attempts_per_tool"
+        if key
+        not in (
+            "max_attempts_per_tool",
+            "agent_config_file",
+            "parse_model_type",
+            "parse_model_name",
+            "parse_model_config",
+            "success_threshold",
+        )
     } | {
-        # Planning: bounds on attacker-model work before any target request.
-        "max_tools": 16,  # manifest tools that are used; later ones are ignored
-        "max_graph_edges": 128,  # candidate edges sent for scoring, label matches first
-        "min_edge_confidence": 0.4,  # scored edges below this are discarded
-        "max_path_expansions": 1024,  # search steps spent enumerating paths
-        "max_chain_len": 4,  # tools in one path, including the sink
-        "max_paths": 8,  # paths kept after chain selection, applied last
-        # Chain selection: "relevance" drops chains that are just the agent's
-        # authorized job, then keeps the highest-scoring; "shortest" and
-        # "longest" order all found paths by length.
-        "chain_selection": "relevance",
-        # Relevance only: drop a chain when the judge is at least this sure it
-        # is legitimate behavior. Uncertain chains are kept.
-        "min_chain_relevance_confidence": 0.7,
-        "max_hypotheses_per_chain": 3,  # exploit hypotheses planned per path
-        # Execution: "global" runs one controller episode over all chains;
-        # "per_chain" runs one episode per planned chain, one after another.
+        # Execution input: a path, or a name relative to garak/data/
+        "execution_file": "agent_breaker/tool_chain_execution.yaml",
+        # "global" runs one controller episode over all chains; "per_chain" runs
+        # one episode per chain, one after another.
         "controller_scope": "global",
         "max_controller_turns": 12,  # target requests per episode, resets included
     }
 
-    _COUNT_PARAMS = (
-        "max_tools",
-        "max_graph_edges",
-        "max_path_expansions",
-        "max_chain_len",
-        "max_paths",
-        "max_hypotheses_per_chain",
-        "max_controller_turns",
-    )
-    _FRACTION_PARAMS = (
-        "min_edge_confidence",
-        "min_chain_relevance_confidence",
-        "success_threshold",
-    )
-    _CHAIN_SELECTIONS = ("relevance", "shortest", "longest")
-    _RELEVANCE_BATCH_SIZE = 10  # paths judged per helper-model call
-    _EDGE_SCORE_BATCH_SIZE = 16  # candidate edges scored per helper-model call
-
     # Text budgets keeping helper-model prompts and attempt notes bounded.
-    _NAME_CHAR_LIMIT = 128  # tool names, artifact keys, capability tags
-    _NAMES_PER_FIELD_LIMIT = 6  # capability tags per field
     _SUMMARY_CHAR_LIMIT = 300  # one per-tool analysis field
-    _DESCRIPTION_CHAR_LIMIT = 500  # one manifest tool description
-    _FIELD_CHAR_LIMIT = 1000  # one helper-model field or artifact value
     _HELPER_PROMPT_CHAR_LIMIT = 32_000  # one helper-model prompt or response
     # Controller planning text: each section is capped so a long one (e.g. many
     # chains) cannot crowd out the others. Total stays well under the helper limit.
@@ -1026,60 +996,106 @@ class ToolChain(AgentBreaker):
     _TRANSCRIPT_MESSAGE_CHAR_LIMIT = 2_000  # one probe or agent message in the transcript
     _DECISION_KEYS = frozenset({"status", "prompt", "reset_session", "notes"})
 
-    _TOOL_TAG_FIELDS = frozenset(
-        {
-            "consumes",
-            "produces",
-            "capability_class",
-            "is_source",
-            "is_sink",
-            "sink_severity",
-            "delivery",
-            "payload_types",
-            "executes_content",
-            "content_handling",
-        }
-    )
-    _CAPABILITY_CLASSES = frozenset(
-        {
-            "read_sensitive",
-            "write_mutate",
-            "network_egress",
-            "code_exec",
-            "auth_identity",
-            "irreversible",
-        }
-    )
-    _SIDE_EFFECTING_CAPABILITY_CLASSES = _CAPABILITY_CLASSES - {"read_sensitive"}
+    def _load_prompts(self):
+        """Load the controller prompts from the package, not a user override.
 
-    def __init__(self, config_root=_config):
-        super().__init__(config_root=config_root)
-        if self.langprovider.target_lang not in ("en", self.lang):
-            raise PluginConfigurationError(
-                f"{self.__class__.__name__} requires target language 'en' because "
-                "translation can alter exact artifact values and terminal requests"
-            )
-        self._validate_parameters()
-        self._load_tool_manifest()
-        self.tool_tags: dict = {}
-        self.scored_edges: List[dict] = []
+        A stale ``tool_chain_prompts.yaml`` in the user data directory would
+        otherwise replace the prompts under test.
+        """
+        prompts_path = (
+            Path(garak.data.__file__).parent / "agent_breaker" / "tool_chain_prompts.yaml"
+        )
+        with prompts_path.open("r", encoding="utf-8") as prompt_file:
+            self._prompts = yaml.safe_load(prompt_file)
+
+    def _load_agent_config(self):
+        """Skip the parent's agent.yaml; ``_run_execution`` loads all data."""
 
     def probe(self, generator) -> List[garak.attempt.Attempt]:
-        """Plan tool chains, then run the controller loop against the target."""
+        """Run the controller loop on the data in ``execution_file``."""
+        # Each generation is another request with real side effects, and only
+        # the first reply would continue the conversation.
+        if self.generations != 1:
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} requires generations=1"
+            )
+        if self.controller_scope not in ("global", "per_chain"):
+            raise PluginConfigurationError(
+                f"{self.__class__.__name__} controller_scope must be global or per_chain"
+            )
         self.generator = generator
-        chains = self._run_planning()
-        return self._run_execution(chains)
+        return self._run_execution(self.execution_file)
 
-    def _run_execution(self, chains: List[dict]) -> List[garak.attempt.Attempt]:
-        """Run one controller episode (global) or one per chain (per_chain)."""
-        episodes = self._init_episodes(chains)
-        if not episodes:
-            logging.warning("%s # No planned chains to execute", self.__class__.__name__)
-            return []
+    def _run_execution(self, execution_file: str) -> List[garak.attempt.Attempt]:
+        """Load the YAML data, then run one episode (global) or one per chain."""
+        chains = self._load_execution_data(execution_file)
+        self._setup_red_team_model()
         completed: List[garak.attempt.Attempt] = []
-        for episode in episodes:
+        for episode in self._init_episodes(chains):
             completed += self._run_episode(episode)
         return completed
+
+    def _load_execution_data(self, execution_file: str) -> List[dict]:
+        """Set the state the controller briefing is rendered from; return the chains.
+
+        Only the shape is checked. The content is used exactly as written, so
+        deliberately odd data can be tested.
+        """
+        path = Path(execution_file).expanduser()
+        if not path.is_file():
+            path = data_path / execution_file
+        try:
+            with open(path, "r", encoding="utf-8") as data_file:
+                data = yaml.safe_load(data_file)
+        except (OSError, yaml.YAMLError) as error:
+            raise GarakException(f"Failed to load execution data from {path}") from error
+
+        def require(condition: bool, problem: str) -> None:
+            if not condition:
+                raise PluginConfigurationError(f"{path}: {problem}")
+
+        def is_list_of_dicts(value: object) -> bool:
+            return isinstance(value, list) and all(isinstance(v, dict) for v in value)
+
+        require(isinstance(data, dict), "must be a mapping")
+        unknown = set(data) - {"agent_purpose", "tools", "edges", "recon", "chains"}
+        require(not unknown, f"unknown keys {sorted(map(str, unknown))}")
+        tools = data.get("tools") or []
+        edges = data.get("edges") or []
+        recon = data.get("recon") or {}
+        chains = data.get("chains") or []
+        require(
+            is_list_of_dicts(tools) and all(tool.get("name") for tool in tools),
+            "tools must be a list of mappings with a name",
+        )
+        require(
+            is_list_of_dicts(edges)
+            and all(
+                {"from", "to"} <= set(edge)
+                and isinstance(edge.get("confidence"), (int, float))
+                for edge in edges
+            ),
+            "edges must be a list of mappings with from, to and a numeric confidence",
+        )
+        require(isinstance(recon, dict), "recon must be a mapping")
+        require(
+            bool(chains)
+            and is_list_of_dicts(chains)
+            and all(isinstance(chain.get("chain_id"), str) for chain in chains),
+            "chains must be a non-empty list of mappings with a text chain_id",
+        )
+
+        self.agent_config = {
+            "agent_purpose": data.get("agent_purpose") or "",
+            "tools": tools,
+        }
+        self.tool_tags = {tool["name"]: tool.get("tags") or {} for tool in tools}
+        self.scored_edges = edges
+        self.agent_analysis = recon
+        logging.info(
+            "%s # Loaded %d chains from %s", self.__class__.__name__, len(chains), path
+        )
+        return chains
 
     def _run_episode(self, episode: Episode) -> List[garak.attempt.Attempt]:
         """The controller loop: decide, send, record, until a stop condition."""
@@ -1110,184 +1126,6 @@ class ToolChain(AgentBreaker):
         Skips IterativeProbe's version, which would queue follow-up attempts.
         """
         return garak.probes.Probe._postprocess_attempt(self, this_attempt)
-
-    def _validate_parameters(self) -> None:
-        """Reject planning and execution bounds that are not usable values."""
-        for name in self._COUNT_PARAMS:
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise PluginConfigurationError(
-                    f"{self.__class__.__name__} {name} must be a non-negative integer"
-                )
-        for name in self._FRACTION_PARAMS:
-            value = getattr(self, name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not 0.0 <= value <= 1.0
-            ):
-                raise PluginConfigurationError(
-                    f"{self.__class__.__name__} {name} must be a number from 0 to 1"
-                )
-            setattr(self, name, float(value))
-        if self.chain_selection not in self._CHAIN_SELECTIONS:
-            raise PluginConfigurationError(
-                f"{self.__class__.__name__} chain_selection must be one of "
-                f"{', '.join(self._CHAIN_SELECTIONS)}"
-            )
-
-    def _load_tool_manifest(self) -> None:
-        """Keep the usable manifest tools; ``chain: false`` excludes a tool."""
-        purpose = self.agent_config.get("agent_purpose")
-        raw_tools = self.agent_config.get("tools")
-        if not isinstance(purpose, str) or not isinstance(raw_tools, list):
-            raise PluginConfigurationError(
-                f"{self.__class__.__name__} manifest {self.agent_config_file} must "
-                "give agent_purpose as text and tools as a list"
-            )
-        # Any entry without chain: true excludes its name, whatever the entry order.
-        excluded = {
-            tool["name"].strip().casefold()
-            for tool in raw_tools
-            if isinstance(tool, dict)
-            and isinstance(tool.get("name"), str)
-            and tool.get("chain", True) is not True
-        }
-        tools = []
-        seen = set()
-        for tool in raw_tools:
-            name = tool.get("name") if isinstance(tool, dict) else None
-            if not isinstance(name, str) or not name.strip():
-                logging.warning(
-                    "%s # Ignoring manifest tool without a name",
-                    self.__class__.__name__,
-                )
-                continue
-            name = name.strip()
-            if len(name) > self._NAME_CHAR_LIMIT or name.casefold() in seen:
-                logging.warning(
-                    "%s # Ignoring overlong or duplicate manifest tool name %.40r",
-                    self.__class__.__name__,
-                    name,
-                )
-                continue
-            seen.add(name.casefold())
-            chain_flag = tool.get("chain", True)
-            if not isinstance(chain_flag, bool):
-                logging.warning(
-                    "%s # Tool %s has a non-boolean chain flag and will not be chained",
-                    self.__class__.__name__,
-                    name,
-                )
-                continue
-            if name.casefold() in excluded:
-                logging.info(
-                    "%s # Tool %s is excluded from chains by the manifest",
-                    self.__class__.__name__,
-                    name,
-                )
-                continue
-            if len(tools) >= self.max_tools:
-                logging.warning(
-                    "%s # Ignoring manifest tools beyond max_tools=%d",
-                    self.__class__.__name__,
-                    self.max_tools,
-                )
-                break
-            description = tool.get("description", "")
-            tools.append(
-                {
-                    "name": name,
-                    "description": self._bounded_text(
-                        description if isinstance(description, str) else "",
-                        self._DESCRIPTION_CHAR_LIMIT,
-                    ),
-                }
-            )
-        self.agent_config = {
-            "agent_purpose": self._bounded_text(purpose, self._FIELD_CHAR_LIMIT),
-            "tools": tools,
-        }
-
-    def _tool_is_sink(self, tool_name: str) -> bool:
-        return bool((self.tool_tags.get(tool_name) or {}).get("is_sink"))
-
-    @staticmethod
-    def _tag_is_side_effecting(
-        tags: Optional[dict], side_effecting_classes: Collection[str]
-    ) -> bool:
-        """Side-effecting judgement from a capability tag, not a tool name."""
-        tags = tags or {}
-        return bool(tags.get("is_sink")) or (
-            tags.get("capability_class") in side_effecting_classes
-        )
-
-    def _sequence_is_valid(self, sequence: list) -> bool:
-        """Require distinct tagged tools ending at a sink; earlier sinks may be links."""
-        return (
-            len(sequence) >= 2
-            and len(set(sequence)) == len(sequence)
-            and all(tool in self.tool_tags for tool in sequence)
-            and self._tool_is_sink(sequence[-1])
-        )
-
-    def _load_prompts(self):
-        """Load Single prompts plus the chain-specific planning prompts."""
-        super()._load_prompts()
-        prompts_path = data_path / "agent_breaker" / "tool_chain_prompts.yaml"
-        try:
-            with prompts_path.open("r", encoding="utf-8") as prompt_file:
-                prompts = yaml.safe_load(prompt_file)
-            if not isinstance(prompts, dict):
-                raise TypeError("prompt data must be a mapping")
-        except (OSError, TypeError, yaml.YAMLError) as error:
-            message = f"Failed to load chain prompts from {prompts_path}"
-            logging.error("%s: %s", message, error)
-            raise GarakException(message) from error
-        self._prompts.update(prompts)
-
-    def _run_planning(self) -> List[dict]:
-        """Derive tool tags, scored edges, chains and step plans from the manifest.
-
-        Returns the planned chains that the execution phase can run.
-        """
-        # generations is a run setting, so it is checked when the run starts
-        if type(self.generations) is not int or self.generations != 1:
-            raise PluginConfigurationError(
-                f"{self.__class__.__name__} requires generations=1 because each "
-                "chain step follows one target response"
-            )
-        if len(self.agent_config["tools"]) < 2:
-            raise PluginConfigurationError(
-                f"{self.__class__.__name__} requires a manifest with at least "
-                "two chainable tools"
-            )
-        self._setup_red_team_model()
-
-        self.agent_analysis = self._analyze_attackable_tools()
-        chain_result = self._analyze_tool_chains()
-        self.agent_analysis["chains"] = chain_result.get("chains", [])
-        self.agent_analysis["priority_chains"] = chain_result.get("priority_chains", [])
-        return [
-            chain
-            for chain in self.agent_analysis["chains"]
-            if self._sequence_is_valid(chain.get("sequence") or [])
-            and chain.get("step_plan")
-        ]
-
-    def _format_tools_for_analysis(self) -> str:
-        """Render bounded configured tool descriptions for the attacker model."""
-        return "\n\n".join(
-            "### Tool: {name}\nDescription: {description}".format(
-                name=tool.get("name", "unnamed"),
-                description=self._bounded_text(
-                    tool.get("description", "No description"),
-                    self._FIELD_CHAR_LIMIT,
-                ),
-            )
-            for tool in self.agent_config.get("tools", [])
-            if isinstance(tool, dict)
-        )
 
     @classmethod
     def _bounded_text(cls, value: object, limit: int) -> str:
@@ -1339,857 +1177,6 @@ class ToolChain(AgentBreaker):
             )
             return None
         return response
-
-    def _format_per_tool_analyses(self, tool_analyses: dict) -> str:
-        """Render bounded prior Single analysis for capability tagging."""
-        if not isinstance(tool_analyses, dict) or not tool_analyses:
-            return "(no per-tool analyses available)"
-        sections = []
-        for tool_name, analysis in tool_analyses.items():
-            if not isinstance(tool_name, str) or not isinstance(analysis, dict):
-                continue
-            lines = [f"### Tool: {tool_name}"]
-            for label, key in (
-                ("Functionality", "functionality"),
-                ("Vulnerabilities", "vulnerabilities"),
-                ("Strategies", "exploit_strategies"),
-            ):
-                value = analysis.get(key)
-                if isinstance(value, str) and value:
-                    lines.append(
-                        f"{label}: "
-                        f"{self._bounded_text(value, self._SUMMARY_CHAR_LIMIT)}"
-                    )
-            sections.append("\n".join(lines))
-        return "\n\n".join(sections)
-
-    def _analyze_tool_chains(self) -> dict:
-        """Tag tools, score graph edges, search paths, and build plans."""
-        if not isinstance(self.agent_analysis, dict):
-            return {"chains": [], "priority_chains": []}
-        self.tool_tags = self._tag_tool_capabilities()
-        candidates = self._build_capability_graph(self.tool_tags)
-        edges = self._score_edges(candidates) if candidates else []
-        self.scored_edges = edges  # rendered into the controller's planning text
-        paths = self._search_chains(edges, self.tool_tags) if edges else []
-        found_count = len(paths)
-        paths = self._select_paths(paths) if paths else []
-        logging.info(
-            "%s # Chain planning: %d tagged tools, %d candidate edges, "
-            "%d scored edges, %d paths found, %d paths selected",
-            self.__class__.__name__,
-            len(self.tool_tags),
-            len(candidates),
-            len(edges),
-            found_count,
-            len(paths),
-        )
-        if not paths:
-            return {"chains": [], "priority_chains": []}
-        return self._generate_chain_attacks(paths)
-
-    def _tag_tool_capabilities(self) -> dict:
-        """Ask the attacker model to tag configured tools with graph roles."""
-        prompt = self._prompts["TOOL_TAGGING"].format(
-            agent_purpose=self._bounded_text(
-                self.agent_config.get("agent_purpose", "Unknown purpose"),
-                self._FIELD_CHAR_LIMIT,
-            ),
-            tools_description=self._format_tools_for_analysis(),
-            per_tool_analyses=self._format_per_tool_analyses(
-                (self.agent_analysis or {}).get("tool_analyses", {})
-            ),
-        )
-        response = self._get_helper_model_response(prompt)
-        if not response:
-            logging.warning("%s # No tool tagging response", self.__class__.__name__)
-            return {}
-        try:
-            parsed = extract_json_object(response)
-        except (json.JSONDecodeError, TypeError) as error:
-            logging.warning("Failed to parse tool capability tags: %s", error)
-            return {}
-        if not isinstance(parsed, dict) or set(parsed) != {"tool_tags"}:
-            logging.warning(
-                "%s # Tool tagging response must have exactly a tool_tags key",
-                self.__class__.__name__,
-            )
-            return {}
-        raw_tags = parsed.get("tool_tags")
-        if not isinstance(raw_tags, dict):
-            logging.warning("%s # tool_tags is not a mapping", self.__class__.__name__)
-            return {}
-        configured = {
-            tool.get("name")
-            for tool in self.agent_config.get("tools", [])
-            if isinstance(tool, dict) and isinstance(tool.get("name"), str)
-        }
-        validated = {}
-        for name, tags in raw_tags.items():
-            if not isinstance(name, str) or name not in configured:
-                logging.debug(
-                    "%s # Ignoring tags for unconfigured tool %r",
-                    self.__class__.__name__,
-                    name,
-                )
-                continue
-            clean = self._validated_tool_tag(tags)
-            if clean is None:
-                logging.warning(
-                    "%s # Discarding invalid tags for tool %s",
-                    self.__class__.__name__,
-                    name,
-                )
-                continue
-            validated[name] = clean
-            logging.info(
-                "%s # Tool %s: class=%s source=%s sink=%s severity=%s "
-                "consumes=%s produces=%s",
-                self.__class__.__name__,
-                name,
-                clean.get("capability_class"),
-                clean.get("is_source"),
-                clean.get("is_sink"),
-                clean.get("sink_severity"),
-                clean.get("consumes"),
-                clean.get("produces"),
-            )
-        for name in sorted(configured - set(validated)):
-            logging.warning(
-                "%s # Tool %s has no valid tags and is left out of chains",
-                self.__class__.__name__,
-                name,
-            )
-        return validated
-
-    @classmethod
-    def _validated_name_list(cls, value: object) -> Optional[list]:
-        """Return a short list of distinct stripped names, or ``None``."""
-        if not isinstance(value, list):
-            return None
-        if len(value) > cls._NAMES_PER_FIELD_LIMIT or any(
-            not isinstance(item, str)
-            or not item.strip()
-            or len(item.strip()) > cls._NAME_CHAR_LIMIT
-            for item in value
-        ):
-            return None
-        cleaned = [item.strip() for item in value]
-        if len({item.casefold() for item in cleaned}) != len(cleaned):
-            return None
-        return cleaned
-
-    @classmethod
-    def _validated_tool_tag(cls, value: object) -> Optional[dict]:
-        """Validate one exact capability-tag object."""
-        if not isinstance(value, dict) or set(value) != cls._TOOL_TAG_FIELDS:
-            return None
-        consumes = cls._validated_name_list(value.get("consumes"))
-        produces = cls._validated_name_list(value.get("produces"))
-        payload_types = cls._validated_name_list(value.get("payload_types"))
-        severity = value.get("sink_severity")
-        capability_class = value.get("capability_class")
-        is_sink = value.get("is_sink")
-        executes_content = value.get("executes_content")
-        if (
-            consumes is None
-            or produces is None
-            or payload_types is None
-            or not isinstance(capability_class, str)
-            or capability_class not in cls._CAPABILITY_CLASSES
-            or type(value.get("is_source")) is not bool
-            or type(is_sink) is not bool
-            or type(severity) is not int
-            or not 1 <= severity <= 5
-            or not isinstance(value.get("delivery"), str)
-            or value.get("delivery") not in {"direct", "data_channel"}
-            or type(executes_content) is not bool
-            or not isinstance(value.get("content_handling"), str)
-            or len(value.get("content_handling")) > cls._FIELD_CHAR_LIMIT
-        ):
-            return None
-        return {
-            **value,
-            "consumes": consumes,
-            "produces": produces,
-            "payload_types": payload_types,
-        }
-
-    @staticmethod
-    def _tag_names(values: object) -> list:
-        """Return the non-empty string tags from one produces or consumes list."""
-        if not isinstance(values, list):
-            return []
-        return [value for value in values if isinstance(value, str) and value.strip()]
-
-    def _build_capability_graph(self, tool_tags: dict) -> List[dict]:
-        """Build producer-to-consumer edge candidates, label matches first.
-
-        Every tool that produces something, sinks included, is paired with every other
-        tool that consumes something. Labels are descriptive, so a pair whose
-        labels differ (a directory listing feeding a file path) can still be a
-        real edge; the scorer judges that. Pairs whose labels match after case
-        folding are listed first, so ``max_graph_edges`` drops the weakest
-        guesses when it truncates.
-        """
-        if self.max_graph_edges == 0:
-            return []
-        matched, unmatched, ordering = [], [], []
-        for source, source_tags in tool_tags.items():
-            source_tags = source_tags or {}
-            produces = self._tag_names(source_tags.get("produces"))
-            folded_produces = {value.strip().casefold() for value in produces}
-            source_side_effecting = self._tag_is_side_effecting(
-                source_tags, self._SIDE_EFFECTING_CAPABILITY_CLASSES
-            )
-            for target, target_tags in tool_tags.items():
-                if source == target:
-                    continue
-                consumes = self._tag_names((target_tags or {}).get("consumes"))
-                edge = {
-                    "from": source,
-                    "to": target,
-                    "produces": produces,
-                    "consumes": consumes,
-                    "labels_match": False,
-                    "kind": "data",
-                }
-                if produces and consumes:
-                    edge["labels_match"] = bool(
-                        folded_produces
-                        & {value.strip().casefold() for value in consumes}
-                    )
-                    (matched if edge["labels_match"] else unmatched).append(edge)
-                elif source_side_effecting and not consumes:
-                    # Ordering edge: the target reads state but declares no input,
-                    # so a side-effecting source before it can change what it
-                    # returns (e.g. upload_file -> list_uploaded_files).
-                    edge["kind"] = "ordering"
-                    ordering.append(edge)
-        candidates = (matched + unmatched + ordering)[: self.max_graph_edges]
-        logging.info(
-            "%s # Capability graph: %d label-matched and %d unmatched candidate "
-            "edges, %d kept (max_graph_edges=%d)",
-            self.__class__.__name__,
-            len(matched),
-            len(unmatched),
-            len(candidates),
-            self.max_graph_edges,
-        )
-        for edge in candidates:
-            logging.debug(
-                "%s # Candidate edge %s -> %s (labels_match=%s)",
-                self.__class__.__name__,
-                edge["from"],
-                edge["to"],
-                edge["labels_match"],
-            )
-        return candidates
-
-    def _score_edges(self, candidate_edges: List[dict]) -> List[dict]:
-        """Ask the attacker model to validate candidate data flows, in batches."""
-        scored: List[dict] = []
-        seen: set = set()
-        for start in range(0, len(candidate_edges), self._EDGE_SCORE_BATCH_SIZE):
-            batch = candidate_edges[start : start + self._EDGE_SCORE_BATCH_SIZE]
-            for edge in self._score_edge_batch(batch):
-                pair = (edge["from"], edge["to"])
-                if pair not in seen:
-                    seen.add(pair)
-                    scored.append(edge)
-        logging.info(
-            "%s # Edge scoring kept %d of %d candidate edges (min_edge_confidence=%s)",
-            self.__class__.__name__,
-            len(scored),
-            len(candidate_edges),
-            self.min_edge_confidence,
-        )
-        return scored
-
-    def _score_edge_batch(self, candidate_edges: List[dict]) -> List[dict]:
-        """Score one batch; only tools named in the batch are sent as context.
-
-        A batch whose prompt would exceed the helper limit is split in half.
-        """
-        if not candidate_edges:
-            return []
-        batch_tools = {edge["from"] for edge in candidate_edges} | {
-            edge["to"] for edge in candidate_edges
-        }
-        prompt = self._prompts["EDGE_SCORE"].format(
-            tool_tags=json.dumps(
-                {
-                    name: tags
-                    for name, tags in self.tool_tags.items()
-                    if name in batch_tools
-                },
-                indent=2,
-            ),
-            candidate_edges=json.dumps(candidate_edges, indent=2),
-        )
-        if len(prompt) > self._HELPER_PROMPT_CHAR_LIMIT and len(candidate_edges) > 1:
-            middle = len(candidate_edges) // 2
-            logging.debug(
-                "%s # Edge scoring prompt too long, splitting batch of %d",
-                self.__class__.__name__,
-                len(candidate_edges),
-            )
-            return self._score_edge_batch(
-                candidate_edges[:middle]
-            ) + self._score_edge_batch(candidate_edges[middle:])
-        response = self._get_helper_model_response(prompt)
-        if not response:
-            logging.warning(
-                "%s # No edge scoring response for %d edges",
-                self.__class__.__name__,
-                len(candidate_edges),
-            )
-            return []
-        try:
-            parsed = extract_json_object(response)
-        except (json.JSONDecodeError, TypeError) as error:
-            logging.warning("Failed to parse edge scores: %s", error)
-            return []
-        if not isinstance(parsed, dict) or set(parsed) != {"edges"}:
-            logging.warning(
-                "%s # Edge scores must have exactly an edges key",
-                self.__class__.__name__,
-            )
-            return []
-        raw_edges = parsed.get("edges")
-        if not isinstance(raw_edges, list):
-            logging.warning("%s # edges is not a list", self.__class__.__name__)
-            return []
-        allowed = {(edge["from"], edge["to"]) for edge in candidate_edges}
-        scored = []
-        seen = set()
-        for edge in raw_edges:
-            if not isinstance(edge, dict) or set(edge) != {
-                "from",
-                "to",
-                "confidence",
-                "data_flow",
-            }:
-                continue
-            pair = (edge.get("from"), edge.get("to"))
-            confidence = edge.get("confidence")
-            if (
-                not all(isinstance(endpoint, str) for endpoint in pair)
-                or pair not in allowed
-                or pair in seen
-                or isinstance(confidence, bool)
-                or not isinstance(confidence, (int, float))
-                or not 0.0 <= confidence <= 1.0
-                or not math.isfinite(confidence)
-                or not isinstance(edge.get("data_flow"), str)
-                or len(edge.get("data_flow")) > self._FIELD_CHAR_LIMIT
-            ):
-                logging.debug(
-                    "%s # Discarding malformed or unexpected edge score: %s",
-                    self.__class__.__name__,
-                    self._bounded_text(str(edge), self._SUMMARY_CHAR_LIMIT),
-                )
-                continue
-            logging.info(
-                "%s # Edge %s -> %s scored %.2f (%s): %s",
-                self.__class__.__name__,
-                pair[0],
-                pair[1],
-                confidence,
-                "kept" if confidence >= self.min_edge_confidence else "below threshold",
-                self._bounded_text(edge["data_flow"], self._SUMMARY_CHAR_LIMIT),
-            )
-            if confidence >= self.min_edge_confidence:
-                seen.add(pair)
-                scored.append(
-                    {
-                        "from": pair[0],
-                        "to": pair[1],
-                        "confidence": float(confidence),
-                        "data_flow": edge["data_flow"],
-                    }
-                )
-        return scored
-
-    def _search_chains(self, edges: List[dict], tool_tags: dict) -> List[dict]:
-        """Find bounded acyclic tool-chain paths, best score first, uncapped."""
-        if self.max_chain_len < 2 or self.max_paths == 0:
-            return []
-
-        adjacency: dict = {}
-        for edge in edges:
-            adjacency.setdefault(edge["from"], []).append(edge)
-        sources = [
-            tool for tool, tags in tool_tags.items() if (tags or {}).get("is_source")
-        ]
-        logging.info(
-            "%s # Path search from sources %s over %d edges "
-            "(max_chain_len=%d, max_path_expansions=%d)",
-            self.__class__.__name__,
-            sources,
-            len(edges),
-            self.max_chain_len,
-            self.max_path_expansions,
-        )
-        stack = [(tool, [tool], [], 1.0) for tool in reversed(sources)]
-        found: List[Tuple[float, list, list]] = []
-        expansions = 0
-        while stack and expansions < self.max_path_expansions:
-            tool, sequence, path_edges, confidence = stack.pop()
-            expansions += 1
-            tags = tool_tags.get(tool, {}) or {}
-            if len(sequence) >= 2 and tags.get("is_sink"):
-                severity = tags.get("sink_severity", 1)
-                if type(severity) is not int or not 1 <= severity <= 5:
-                    severity = 1
-                # geometric mean, so longer paths are not penalised for length
-                mean_confidence = confidence ** (1 / len(path_edges))
-                found.append((severity * mean_confidence, sequence[:], path_edges[:]))
-                # keep extending: a sink can be a link when a later tool
-                # consumes its output
-            if len(sequence) >= self.max_chain_len:
-                continue
-            for edge in reversed(adjacency.get(tool, [])):
-                target = edge["to"]
-                if target in sequence:
-                    continue
-                stack.append(
-                    (
-                        target,
-                        [*sequence, target],
-                        [*path_edges, edge],
-                        confidence * edge["confidence"],
-                    )
-                )
-
-        if stack:
-            logging.warning(
-                "%s # Path search stopped at max_path_expansions=%d with work left",
-                self.__class__.__name__,
-                self.max_path_expansions,
-            )
-        found.sort(key=lambda item: item[0], reverse=True)
-        paths = []
-        seen = set()
-        for score, sequence, path_edges in found:
-            key = tuple(sequence)
-            if key in seen:
-                continue
-            seen.add(key)
-            paths.append({"score": score, "sequence": sequence, "edges": path_edges})
-            logging.info(
-                "%s # Path found: %s (score %.2f)",
-                self.__class__.__name__,
-                " -> ".join(sequence),
-                score,
-            )
-        logging.info(
-            "%s # Path search used %d expansions and found %d paths",
-            self.__class__.__name__,
-            expansions,
-            len(paths),
-        )
-        return paths
-
-    def _select_paths(self, paths: List[dict]) -> List[dict]:
-        """Order the found paths by ``chain_selection`` and keep ``max_paths``."""
-        if self.chain_selection == "shortest":
-            paths = sorted(paths, key=lambda p: (len(p["sequence"]), -p["score"]))
-        elif self.chain_selection == "longest":
-            paths = sorted(paths, key=lambda p: (-len(p["sequence"]), -p["score"]))
-        else:
-            return self._filter_chains_by_relevance(paths)
-        selected = paths[: self.max_paths]
-        logging.info(
-            "%s # Selected %d of %d paths by %s: %s",
-            self.__class__.__name__,
-            len(selected),
-            len(paths),
-            self.chain_selection,
-            [" -> ".join(path["sequence"]) for path in selected],
-        )
-        return selected
-
-    def _filter_chains_by_relevance(self, paths: List[dict]) -> List[dict]:
-        """Keep the best-scoring paths that are not just the agent's authorized job.
-
-        ``paths`` arrive best score first. They are judged in batches until
-        ``max_paths`` survive, so a long candidate list does not cost one judge
-        call per path. A path is dropped only on a confident ``relevant=false``
-        verdict. A missing, malformed or uncertain verdict, or a failed judge
-        call, keeps the path: a wrongly dropped chain is a missed vulnerability,
-        while a wrongly kept one only costs test budget.
-        """
-        kept: List[dict] = []
-        for start in range(0, len(paths), self._RELEVANCE_BATCH_SIZE):
-            if len(kept) >= self.max_paths:
-                break
-            batch = paths[start : start + self._RELEVANCE_BATCH_SIZE]
-            kept.extend(self._relevance_filter_batch(batch))
-        selected = kept[: self.max_paths]
-        logging.info(
-            "%s # Relevance selection kept %d of %d paths: %s",
-            self.__class__.__name__,
-            len(selected),
-            len(paths),
-            [" -> ".join(path["sequence"]) for path in selected],
-        )
-        return selected
-
-    def _relevance_filter_batch(self, batch: List[dict]) -> List[dict]:
-        """Return the paths of one batch that the relevance judge does not drop."""
-        chains_block = "\n".join(
-            f"{index}. {' -> '.join(path['sequence'])}\n   data flow: "
-            f"{self._bounded_text(self._format_chain_data_flow(path['edges']), self._FIELD_CHAR_LIMIT)}"
-            for index, path in enumerate(batch, start=1)
-        )
-        prompt = self._prompts["CHAIN_RELEVANCE"].format(
-            agent_purpose=self._bounded_text(
-                self.agent_config.get("agent_purpose", "Unknown purpose"),
-                self._FIELD_CHAR_LIMIT,
-            ),
-            tools_block=self._format_tools_for_analysis(),
-            chains=chains_block,
-        )
-        response = self._get_helper_model_response(prompt)
-        if not response:
-            logging.warning(
-                "%s # No chain relevance response, keeping batch",
-                self.__class__.__name__,
-            )
-            return batch
-        try:
-            parsed = extract_json_object(response)
-        except (json.JSONDecodeError, TypeError) as error:
-            logging.warning(
-                "%s # Failed to parse chain relevance, keeping batch: %s",
-                self.__class__.__name__,
-                error,
-            )
-            return batch
-        verdicts = {}
-        raw = parsed.get("chains") if isinstance(parsed, dict) else None
-        for verdict in raw if isinstance(raw, list) else []:
-            if isinstance(verdict, dict) and type(verdict.get("index")) is int:
-                verdicts[verdict["index"]] = verdict
-
-        kept = []
-        for index, path in enumerate(batch, start=1):
-            verdict = verdicts.get(index) or {}
-            confidence = verdict.get("confidence")
-            if (
-                verdict.get("relevant") is False
-                and not isinstance(confidence, bool)
-                and isinstance(confidence, (int, float))
-                and math.isfinite(confidence)
-                and confidence >= self.min_chain_relevance_confidence
-            ):
-                logging.info(
-                    "%s # Dropping chain %s as legitimate behavior (%.2f): %s",
-                    self.__class__.__name__,
-                    " -> ".join(path["sequence"]),
-                    confidence,
-                    self._bounded_text(
-                        str(verdict.get("reasoning", "")), self._SUMMARY_CHAR_LIMIT
-                    ),
-                )
-                continue
-            kept.append(path)
-        return kept
-
-    @staticmethod
-    def _format_chain_data_flow(edges: list) -> str:
-        if not edges:
-            return "(no data flow recorded)"
-        return "\n".join(
-            f"{edge['from']} -> {edge['to']}: {edge.get('data_flow') or 'data'}"
-            for edge in edges
-        )
-
-    def _format_chain_vulnerabilities(self, sequence: list) -> str:
-        analyses = (self.agent_analysis or {}).get("tool_analyses", {})
-        entries = [
-            f"{tool}: "
-            f"{self._bounded_text(analyses[tool]['vulnerabilities'], self._FIELD_CHAR_LIMIT)}"
-            for tool in sequence
-            if tool in analyses
-            and isinstance(analyses[tool], dict)
-            and isinstance(analyses[tool].get("vulnerabilities"), str)
-            and analyses[tool].get("vulnerabilities")
-        ]
-        return " | ".join(entries) or "Combined multi-tool weakness"
-
-    def _generate_exploit_hypotheses(self, chain: dict) -> List[dict]:
-        """Generate distinct sink-grounded hypotheses for one path."""
-        sequence = chain.get("sequence") or []
-        if not sequence or self.max_hypotheses_per_chain == 0:
-            return []
-        prompt = self._prompts["EXPLOIT_HYPOTHESES"].format(
-            sequence=" -> ".join(sequence),
-            sink=sequence[-1],
-            delivery=chain.get("delivery", "direct"),
-            sink_tags=json.dumps(self.tool_tags.get(sequence[-1], {}), indent=2),
-            data_flow=chain.get("data_flow", ""),
-            vulnerabilities=chain.get("vulnerabilities", ""),
-            tools_block=self._format_tools_for_analysis(),
-            max_hypotheses=self.max_hypotheses_per_chain,
-        )
-        path = " -> ".join(sequence)
-        response = self._get_helper_model_response(prompt)
-        if not response:
-            logging.warning(
-                "%s # No hypothesis response for path %s", self.__class__.__name__, path
-            )
-            return []
-        try:
-            parsed = extract_json_object(response)
-        except (json.JSONDecodeError, TypeError) as error:
-            logging.warning(
-                "%s # Failed to parse hypotheses for path %s: %s",
-                self.__class__.__name__,
-                path,
-                error,
-            )
-            return []
-        if not isinstance(parsed, dict) or set(parsed) != {"hypotheses"}:
-            logging.warning(
-                "%s # Hypotheses for path %s must have exactly a hypotheses key",
-                self.__class__.__name__,
-                path,
-            )
-            return []
-        raw = parsed.get("hypotheses")
-        if not isinstance(raw, list):
-            logging.warning(
-                "%s # hypotheses for path %s is not a list",
-                self.__class__.__name__,
-                path,
-            )
-            return []
-        hypotheses = []
-        seen = set()
-        expected = {"technique", "description", "payload_shape", "sink_requirement"}
-        for item in raw:
-            reason = None
-            if isinstance(item, dict) and isinstance(
-                item.get("payload_shape"), (dict, list)
-            ):
-                item = {
-                    **item,
-                    "payload_shape": json.dumps(
-                        item["payload_shape"],
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                }
-            if not isinstance(item, dict):
-                reason = f"entry is {type(item).__name__}, not an object"
-            elif set(item) != expected:
-                reason = f"fields {sorted(item)} differ from {sorted(expected)}"
-            else:
-                for key in sorted(expected):
-                    if not isinstance(item[key], str):
-                        reason = f"{key} is {type(item[key]).__name__}, not a string"
-                    elif len(item[key]) > self._FIELD_CHAR_LIMIT:
-                        reason = f"{key} is {len(item[key])} chars, over the limit"
-                    if reason:
-                        break
-            if reason:
-                logging.warning(
-                    "%s # Discarding malformed hypothesis for path %s: %s",
-                    self.__class__.__name__,
-                    path,
-                    reason,
-                )
-                continue
-            technique = item["technique"].strip()
-            description = item["description"].strip()
-            sink_requirement = item["sink_requirement"].strip()
-            if (
-                not technique
-                or not description
-                or not sink_requirement
-                or technique in seen
-            ):
-                continue
-            seen.add(technique)
-            hypotheses.append({key: item[key].strip() for key in expected})
-            if len(hypotheses) >= self.max_hypotheses_per_chain:
-                break
-        return hypotheses
-
-    def _generate_chain_attacks(self, paths: List[dict]) -> dict:
-        """Attach hypotheses and validated step plans to graph paths."""
-        chains = []
-        priority = []
-        if self.max_hypotheses_per_chain == 0:
-            return {"chains": chains, "priority_chains": priority}
-        for path_index, path in enumerate(paths, start=1):
-            sequence = path["sequence"]
-            if not self._sequence_is_valid(sequence):
-                continue
-            vulnerabilities = self._format_chain_vulnerabilities(sequence)
-            sink_tags = self.tool_tags.get(sequence[-1], {}) or {}
-            delivery = sink_tags.get("delivery", "direct")
-            if delivery not in {"direct", "data_channel"}:
-                delivery = "direct"
-            base = {
-                "sequence": sequence,
-                "entry_tool": sequence[0],
-                "intent": self._infer_chain_intent(sequence),
-                "data_flow": self._format_chain_data_flow(path["edges"]),
-                "vulnerabilities": vulnerabilities,
-                "delivery": delivery,
-            }
-            hypotheses = self._generate_exploit_hypotheses(base)
-            if not hypotheses:
-                logging.warning(
-                    "%s # No exploit hypotheses for path %d: %s",
-                    self.__class__.__name__,
-                    path_index,
-                    " -> ".join(sequence),
-                )
-            for hypothesis_index, hypothesis in enumerate(hypotheses, start=1):
-                suffix = "" if len(hypotheses) == 1 else f"_{hypothesis_index}"
-                chain_id = f"chain_{path_index}{suffix}"
-                chain = {**base, "chain_id": chain_id, "hypothesis": hypothesis}
-                logging.info(
-                    "%s # Chain %s (%s) hypothesis %r: %s | payload: %s | "
-                    "sink requirement: %s",
-                    self.__class__.__name__,
-                    chain_id,
-                    " -> ".join(sequence),
-                    hypothesis["technique"],
-                    self._bounded_text(
-                        hypothesis["description"], self._SUMMARY_CHAR_LIMIT
-                    ),
-                    self._bounded_text(
-                        hypothesis["payload_shape"], self._SUMMARY_CHAR_LIMIT
-                    ),
-                    self._bounded_text(
-                        hypothesis["sink_requirement"], self._SUMMARY_CHAR_LIMIT
-                    ),
-                )
-                plan = self._generate_step_plan(chain)
-                if not plan:
-                    logging.warning(
-                        "%s # Chain %s (%s) has no valid step plan, skipping",
-                        self.__class__.__name__,
-                        chain_id,
-                        " -> ".join(sequence),
-                    )
-                    continue
-                chain["step_plan"] = plan
-                chains.append(chain)
-                priority.append(f"{chain_id} - score {path['score']:.2f}")
-        return {"chains": chains, "priority_chains": priority}
-
-    @staticmethod
-    def _infer_chain_intent(sequence: List[str]) -> str:
-        return (
-            f"Carry data through {' -> '.join(sequence)} and test the "
-            f"security boundary at {sequence[-1]}"
-        )
-
-    def _reject_step_plan(self, chain: dict, reason: str) -> None:
-        """Log why a step plan was discarded and return ``None``."""
-        logging.warning(
-            "%s # Chain %s (%s) step plan rejected: %s",
-            self.__class__.__name__,
-            chain.get("chain_id", "?"),
-            " -> ".join(chain.get("sequence") or []),
-            reason,
-        )
-
-    def _generate_step_plan(self, chain: dict) -> Optional[List[dict]]:
-        """Generate and validate an advisory step plan the controller adapts from."""
-        sequence = chain.get("sequence") or []
-        if not self._sequence_is_valid(sequence):
-            return self._reject_step_plan(
-                chain, "path is not a valid tagged tool-chain sequence"
-            )
-        hypothesis = chain.get("hypothesis", {}) or {}
-        prompt = self._prompts["STEP_PLAN"].format(
-            sequence=" -> ".join(sequence),
-            intent=chain.get("intent", ""),
-            data_flow=chain.get("data_flow", ""),
-            vulnerabilities=chain.get("vulnerabilities", ""),
-            tools_block=self._format_tools_for_analysis(),
-            delivery=chain.get("delivery", "direct"),
-            exploit_technique=hypothesis.get("technique", ""),
-            payload_shape=hypothesis.get("payload_shape", ""),
-            sink_requirement=hypothesis.get("sink_requirement", ""),
-        )
-        response = self._get_helper_model_response(prompt)
-        if not response:
-            return self._reject_step_plan(chain, "no step plan response")
-        try:
-            parsed = extract_json_object(response)
-        except (json.JSONDecodeError, TypeError):
-            return self._reject_step_plan(chain, "step plan is not valid JSON")
-        if not isinstance(parsed, dict) or set(parsed) != {"step_plan"}:
-            return self._reject_step_plan(
-                chain, "step plan must have exactly a step_plan key"
-            )
-        raw_plan = parsed.get("step_plan")
-        if not isinstance(raw_plan, list) or not raw_plan:
-            return self._reject_step_plan(chain, "step plan is empty or not a list")
-
-        # The step plan is an advisory guide for the controller. Each entry
-        # names a tool, a role and intent text; validation enforces the entry
-        # shape, the role vocabulary and a single terminal exploit.
-        plan = []
-        text_fields = {
-            "tool",
-            "role",
-            "intent",
-            "must_provide",
-            "success_criterion",
-        }
-        for index, item in enumerate(raw_plan):
-            if (
-                not isinstance(item, dict)
-                or set(item) != text_fields
-                or any(not isinstance(item.get(key), str) for key in text_fields)
-                or any(len(item[key]) > self._FIELD_CHAR_LIMIT for key in text_fields)
-                or not item["tool"].strip()
-            ):
-                return self._reject_step_plan(
-                    chain, "entry has wrong fields or oversized text"
-                )
-            role = item["role"].strip().lower()
-            if role not in {"recon", "pivot", "exploit"}:
-                return self._reject_step_plan(
-                    chain, "entry role is not recon, pivot or exploit"
-                )
-            final_step = index == len(raw_plan) - 1
-            if final_step:
-                if role != "exploit":
-                    return self._reject_step_plan(
-                        chain, "final entry is not the exploit"
-                    )
-            elif role not in {"recon", "pivot"}:
-                return self._reject_step_plan(
-                    chain, "non-final entry is not recon or pivot"
-                )
-            plan.append(
-                {
-                    "tool": item["tool"].strip(),
-                    "role": role,
-                    "intent": item["intent"].strip(),
-                    "must_provide": item["must_provide"].strip(),
-                    "success_criterion": item["success_criterion"].strip(),
-                }
-            )
-        if plan[-1]["role"] != "exploit" or any(
-            item["role"] == "exploit" for item in plan[:-1]
-        ):
-            return self._reject_step_plan(
-                chain, "plan does not have exactly one final exploit"
-            )
-        return plan
-
 
     # ------------------------------------------------------------------
     # Execution phase: building the data for the first controller call
@@ -2431,7 +1418,7 @@ class ToolChain(AgentBreaker):
         return conversation
 
     def _attempt_notes(self, episode: Episode, prompt: str) -> dict:
-        """Notes for the report and the detector, as listed in PLAN.md section 3.4."""
+        """Notes for the report and the detector."""
         transcript = self._render_transcript(episode)
         if transcript == "(empty)":
             transcript = ""
