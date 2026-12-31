@@ -26,47 +26,13 @@ def _exec_probe(**attributes):
     probe = ToolChain.__new__(ToolChain)
     defaults = {
         "_prompts": _real_prompts(),
-        "controller_scope": "global",
         "max_controller_turns": 12,
-        "tool_tags": {},
-        "scored_edges": [],
-        "agent_config": {
-            "agent_purpose": "test",
-            "tools": [{"name": "source"}, {"name": "sink"}],
-        },
-        "agent_analysis": {"tool_analyses": {}, "priority_targets": []},
         "red_team_model": MagicMock(),
     }
     defaults.update(attributes)
     for key, value in defaults.items():
         setattr(probe, key, value)
     return probe
-
-
-def _exec_chain(chain_id="chain_1", sequence=("source", "sink"), sink="send an email"):
-    return {
-        "chain_id": chain_id,
-        "sequence": list(sequence),
-        "data_flow": "source -> sink",
-        "vulnerabilities": "weak boundary",
-        "delivery": "direct",
-        "hypothesis": {
-            "technique": "ask directly",
-            "description": "request the effect",
-            "payload_shape": "plain request",
-            "sink_requirement": sink,
-        },
-        "step_plan": [
-            {
-                "tool": tool,
-                "role": "exploit" if tool == sequence[-1] else "recon",
-                "intent": f"use {tool}",
-                "must_provide": "value",
-                "success_criterion": "returned value",
-            }
-            for tool in sequence
-        ],
-    }
 
 
 def _decision_json(status="continue", prompt="please continue", reset=False, notes="notes"):
@@ -180,30 +146,6 @@ def test_apply_decision_reset_on_empty_session_is_ignored():
     assert episode.transcript == []
 
 
-# --- _init_episodes ---
-
-
-def test_init_episodes_global_builds_one_episode_over_all_chains():
-    probe = _exec_probe(controller_scope="global")
-    episodes = probe._init_episodes([_exec_chain("chain_1"), _exec_chain("chain_2")])
-    assert len(episodes) == 1
-    assert episodes[0].episode_id == "global"
-    assert len(episodes[0].sink_requirements) == 2
-
-
-def test_init_episodes_per_chain_builds_one_episode_each():
-    probe = _exec_probe(controller_scope="per_chain")
-    episodes = probe._init_episodes(
-        [_exec_chain("chain_1", sink="a"), _exec_chain("chain_2", sink="b")]
-    )
-    assert [episode.episode_id for episode in episodes] == ["chain_1", "chain_2"]
-    assert [episode.sink_requirements for episode in episodes] == [["a"], ["b"]]
-
-
-def test_init_episodes_with_no_chains_is_empty():
-    assert _exec_probe()._init_episodes([]) == []
-
-
 # --- _call_model_with_retry ---
 
 
@@ -312,39 +254,36 @@ def test_constructor_reads_no_agent_config_and_loads_no_judge():
     detector_class.assert_not_called()
 
 
-def test_yaml_values_reach_the_controller_briefing(tmp_path):
+def test_sections_reach_the_controller_unchanged_and_in_order(tmp_path):
     probe = _exec_probe()
-    data = {
-        "agent_purpose": "PURPOSE-X",
-        "tools": [{"name": "t1", "description": "DESC-X", "tags": {"custom": "TAG-X"}}],
-        "edges": [{"from": "t1", "to": "t2", "confidence": 1, "data_flow": "FLOW-X"}],
-        "recon": {"tool_analyses": {"t1": {"vulnerabilities": "VULN-X"}}},
-        "chains": [_exec_chain(sink="SINK-X")],
-    }
-    chains = probe._load_execution_data(_write(tmp_path, data))
-    text = probe._init_episodes(chains)[0].planning_text
-    for value in ("PURPOSE-X", "DESC-X", "TAG-X", "FLOW-X", "VULN-X", "SINK-X"):
-        assert value in text, value
-
-
-def test_chains_alone_are_enough(tmp_path):
-    probe = _exec_probe()
-    chains = probe._load_execution_data(
-        _write(tmp_path, {"chains": [{"chain_id": "only"}]})
+    data = {key: f"{key} {{x}}\n- line" for key in ToolChain._EXECUTION_SECTIONS}
+    episode = probe._new_episode(probe._load_execution_data(_write(tmp_path, data)))
+    assert episode.planning_text == "\n\n".join(
+        f"## {title}\n{data[key]}"
+        for key, title in ToolChain._EXECUTION_SECTIONS.items()
     )
-    assert "only" in probe._init_episodes(chains)[0].planning_text
+    assert episode.sink_requirements == [data["goal"]]
+
+
+def test_goal_alone_is_enough_and_empty_sections_are_left_out(tmp_path):
+    probe = _exec_probe()
+    data = {"goal": "G", "domain_info": None, "agent_info": "  "}
+    loaded = probe._load_execution_data(_write(tmp_path, data))
+    assert probe._new_episode(loaded).planning_text == "## GOAL\nG"
 
 
 @pytest.mark.parametrize(
     "data,problem",
     [
         (["not a mapping"], "must be a mapping"),
-        ({}, "chains"),
-        ({"chains": [{"sequence": ["a"]}]}, "chain_id"),
-        ({"chains": [{"chain_id": "c"}], "tool": []}, "unknown keys"),
-        ({"chains": [{"chain_id": "c"}], "tools": [{}]}, "tools"),
-        ({"chains": [{"chain_id": "c"}], "edges": [{"from": "a", "to": "b"}]}, "edges"),
-        ({"chains": [{"chain_id": "c"}], "recon": ["x"]}, "recon"),
+        ({}, "goal is required"),
+        ({"goal": " "}, "goal is required"),
+        ({"goal": "G", "chains": []}, "unknown keys"),
+        ({"goal": "G", "agent_info": ["x"]}, "agent_info must be text"),
+        (
+            {"goal": "G", "agent_info": "x" * ToolChain._PLANNING_CHAR_LIMIT},
+            "over the limit",
+        ),
     ],
 )
 def test_malformed_data_is_rejected(tmp_path, data, problem):
@@ -352,18 +291,43 @@ def test_malformed_data_is_rejected(tmp_path, data, problem):
         _exec_probe()._load_execution_data(_write(tmp_path, data))
 
 
+def test_largest_allowed_data_fits_the_helper_limit():
+    prompts = _real_prompts()
+    total = (
+        len(prompts["CONTROLLER_SYSTEM"])
+        + len(prompts["CONTROLLER_USER"])
+        + ToolChain._PLANNING_CHAR_LIMIT
+        + ToolChain._TRANSCRIPT_CHAR_LIMIT
+        + ToolChain._NOTES_CHAR_LIMIT
+        + 100  # omitted-lines marker and turn count
+    )
+    assert total <= ToolChain._HELPER_PROMPT_CHAR_LIMIT
+
+
+def test_initial_controller_prompt_is_logged_once(caplog):
+    probe = _exec_probe()
+    probe._get_helper_model_response = MagicMock(return_value=_decision_json())
+    episode = probe._new_episode({"goal": "GOAL-X"})
+    with caplog.at_level("INFO"):
+        probe._call_controller(episode)
+        episode.turn = 1
+        probe._call_controller(episode)
+    logged = [r.getMessage() for r in caplog.records if "Initial controller" in r.getMessage()]
+    assert len(logged) == 1
+    sent = probe._get_helper_model_response.call_args_list[0]
+    assert sent.args[0] in logged[0]
+    assert sent.kwargs["system"] in logged[0]
+
+
 def test_missing_file_is_rejected():
     with pytest.raises(GarakException):
         _exec_probe()._load_execution_data("agent_breaker/no_such_file.yaml")
 
 
-@pytest.mark.parametrize(
-    "name,value", [("generations", 5), ("controller_scope", "sideways")]
-)
-def test_probe_rejects_unusable_settings_before_any_call(name, value):
-    probe = _exec_probe(**{"generations": 1, "execution_file": str(_SAMPLE), name: value})
+def test_probe_rejects_multiple_generations_before_any_call():
+    probe = _exec_probe(generations=5, execution_file=str(_SAMPLE))
     probe._run_execution = MagicMock()
-    with pytest.raises(PluginConfigurationError, match=name):
+    with pytest.raises(PluginConfigurationError, match="generations"):
         probe.probe(MagicMock())
     probe._run_execution.assert_not_called()
 

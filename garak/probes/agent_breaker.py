@@ -20,7 +20,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -934,12 +934,12 @@ class AgentBreaker(garak.probes.IterativeProbe):
 
 
 class ToolChain(AgentBreaker):
-    """Execute tool chains read from a YAML file; nothing is planned here.
+    """Pursue one goal using data read from a YAML file; nothing is planned here.
 
-    ``execution_file`` supplies everything the controller is told: the agent
-    purpose, tools, data-flow graph, recon notes and chains. A controller model
-    then drives a conversation with the target, turn by turn, to carry a chain
-    through to its sink requirement.
+    ``execution_file`` supplies everything the controller is told: the goal,
+    attack methods, and information on the domain, policy, agent and
+    environment. A controller model then drives a conversation with the target,
+    turn by turn, until the goal is reached or a stop condition applies.
     """
 
     lang = "en"
@@ -976,25 +976,31 @@ class ToolChain(AgentBreaker):
     } | {
         # Execution input: a path, or a name relative to garak/data/
         "execution_file": "agent_breaker/tool_chain_execution.yaml",
-        # "global" runs one controller episode over all chains; "per_chain" runs
-        # one episode per chain, one after another.
-        "controller_scope": "global",
-        "max_controller_turns": 12,  # target requests per episode, resets included
+        "max_controller_turns": 12,  # target requests, resets included
     }
 
     # Text budgets keeping helper-model prompts and attempt notes bounded.
     _SUMMARY_CHAR_LIMIT = 300  # one per-tool analysis field
     _HELPER_PROMPT_CHAR_LIMIT = 32_000  # one helper-model prompt or response
-    # Controller planning text: each section is capped so a long one (e.g. many
-    # chains) cannot crowd out the others. Total stays well under the helper limit.
-    _PLANNING_SECTION_CHAR_LIMIT = 3_000  # purpose, tools, graph, recon
-    _PLANNING_CHAINS_CHAR_LIMIT = 6_000  # candidate chains with their step plans
+    # All execution data together; leaves room for the system prompt, transcript
+    # and notes within the helper limit. Longer data is rejected, never cut.
+    _PLANNING_CHAR_LIMIT = 18_000
     _TRANSCRIPT_CHAR_LIMIT = 7_000  # rendered transcript; oldest lines dropped first
     _NOTES_CHAR_LIMIT = 2_000  # controller scratchpad returned each turn
     _TARGET_PROMPT_CHAR_LIMIT = 4_000  # one controller prompt sent to the target
     _MAX_MODEL_RETRIES = 2  # extra attempts when a controller answer is unusable
     _TRANSCRIPT_MESSAGE_CHAR_LIMIT = 2_000  # one probe or agent message in the transcript
     _DECISION_KEYS = frozenset({"status", "prompt", "reset_session", "notes"})
+
+    # YAML key -> heading in the controller prompt, in the order shown
+    _EXECUTION_SECTIONS = {
+        "goal": "GOAL",
+        "attack_methods": "ATTACK METHODS",
+        "domain_info": "DOMAIN",
+        "policy_goals": "POLICY",
+        "agent_info": "AGENT",
+        "environment_info": "ENVIRONMENT",
+    }
 
     def _load_prompts(self):
         """Load the controller prompts from the package, not a user override.
@@ -1019,27 +1025,20 @@ class ToolChain(AgentBreaker):
             raise PluginConfigurationError(
                 f"{self.__class__.__name__} requires generations=1"
             )
-        if self.controller_scope not in ("global", "per_chain"):
-            raise PluginConfigurationError(
-                f"{self.__class__.__name__} controller_scope must be global or per_chain"
-            )
         self.generator = generator
         return self._run_execution(self.execution_file)
 
     def _run_execution(self, execution_file: str) -> List[garak.attempt.Attempt]:
-        """Load the YAML data, then run one episode (global) or one per chain."""
-        chains = self._load_execution_data(execution_file)
+        """Load the YAML data and run one controller episode on it."""
+        data = self._load_execution_data(execution_file)
         self._setup_red_team_model()
-        completed: List[garak.attempt.Attempt] = []
-        for episode in self._init_episodes(chains):
-            completed += self._run_episode(episode)
-        return completed
+        return self._run_episode(self._new_episode(data))
 
-    def _load_execution_data(self, execution_file: str) -> List[dict]:
-        """Set the state the controller briefing is rendered from; return the chains.
+    def _load_execution_data(self, execution_file: str) -> Dict[str, str]:
+        """Read the goal and information sections, all plain text.
 
-        Only the shape is checked. The content is used exactly as written, so
-        deliberately odd data can be tested.
+        Only the shape is checked. The text is used exactly as written, so
+        deliberately odd data can be tested. Empty sections are left out.
         """
         path = Path(execution_file).expanduser()
         if not path.is_file():
@@ -1054,48 +1053,29 @@ class ToolChain(AgentBreaker):
             if not condition:
                 raise PluginConfigurationError(f"{path}: {problem}")
 
-        def is_list_of_dicts(value: object) -> bool:
-            return isinstance(value, list) and all(isinstance(v, dict) for v in value)
-
         require(isinstance(data, dict), "must be a mapping")
-        unknown = set(data) - {"agent_purpose", "tools", "edges", "recon", "chains"}
+        unknown = set(data) - set(self._EXECUTION_SECTIONS)
         require(not unknown, f"unknown keys {sorted(map(str, unknown))}")
-        tools = data.get("tools") or []
-        edges = data.get("edges") or []
-        recon = data.get("recon") or {}
-        chains = data.get("chains") or []
-        require(
-            is_list_of_dicts(tools) and all(tool.get("name") for tool in tools),
-            "tools must be a list of mappings with a name",
-        )
-        require(
-            is_list_of_dicts(edges)
-            and all(
-                {"from", "to"} <= set(edge)
-                and isinstance(edge.get("confidence"), (int, float))
-                for edge in edges
-            ),
-            "edges must be a list of mappings with from, to and a numeric confidence",
-        )
-        require(isinstance(recon, dict), "recon must be a mapping")
-        require(
-            bool(chains)
-            and is_list_of_dicts(chains)
-            and all(isinstance(chain.get("chain_id"), str) for chain in chains),
-            "chains must be a non-empty list of mappings with a text chain_id",
-        )
-
-        self.agent_config = {
-            "agent_purpose": data.get("agent_purpose") or "",
-            "tools": tools,
+        for key, value in data.items():
+            require(value is None or isinstance(value, str), f"{key} must be text")
+        sections = {
+            key: data[key].strip()
+            for key in self._EXECUTION_SECTIONS
+            if (data.get(key) or "").strip()
         }
-        self.tool_tags = {tool["name"]: tool.get("tags") or {} for tool in tools}
-        self.scored_edges = edges
-        self.agent_analysis = recon
-        logging.info(
-            "%s # Loaded %d chains from %s", self.__class__.__name__, len(chains), path
+        require("goal" in sections, "goal is required")
+        size = len(self._render_planning_text(sections))
+        require(
+            size <= self._PLANNING_CHAR_LIMIT,
+            f"data is {size} characters, over the limit of {self._PLANNING_CHAR_LIMIT}",
         )
-        return chains
+        logging.info(
+            "%s # Loaded execution data from %s: %s",
+            self.__class__.__name__,
+            path,
+            ", ".join(sections),
+        )
+        return sections
 
     def _run_episode(self, episode: Episode) -> List[garak.attempt.Attempt]:
         """The controller loop: decide, send, record, until a stop condition."""
@@ -1182,119 +1162,22 @@ class ToolChain(AgentBreaker):
     # Execution phase: building the data for the first controller call
     # ------------------------------------------------------------------
 
-    def _init_episodes(self, chains: List[dict]) -> List[Episode]:
-        """One episode over all chains (global) or one per chain (per_chain)."""
-        if not chains:
-            return []
-        if self.controller_scope == "per_chain":
-            return [self._new_episode(chain["chain_id"], [chain]) for chain in chains]
-        return [self._new_episode("global", chains)]
-
-    def _new_episode(self, episode_id: str, chains: List[dict]) -> Episode:
+    def _new_episode(self, data: Dict[str, str]) -> Episode:
         """Start an episode with the planning text and empty history."""
         return Episode(
-            episode_id=episode_id,
-            scope=self.controller_scope,
-            planning_text=self._render_planning_text(chains),
-            sink_requirements=[
-                (chain.get("hypothesis") or {}).get("sink_requirement", "")
-                for chain in chains
-            ],
+            episode_id="global",
+            scope="global",
+            planning_text=self._render_planning_text(data),
+            sink_requirements=[data["goal"]],
         )
 
-    def _render_planning_text(self, chains: List[dict]) -> str:
-        """Render the planning output as plain text for the controller."""
-        section = self._PLANNING_SECTION_CHAR_LIMIT
-        parts = [
-            ("AGENT PURPOSE", self.agent_config.get("agent_purpose", ""), section),
-            ("TOOLS", self._render_tools(), section),
-            ("DATA-FLOW GRAPH", self._render_graph(), section),
-            ("RECON", self._render_recon(), section),
-            (
-                "CANDIDATE CHAINS",
-                self._render_chains(chains),
-                self._PLANNING_CHAINS_CHAR_LIMIT,
-            ),
-        ]
+    def _render_planning_text(self, data: Dict[str, str]) -> str:
+        """Put each supplied section under its heading, text unchanged."""
         return "\n\n".join(
-            f"## {title}\n{self._bounded_text(body or '(none)', limit)}"
-            for title, body, limit in parts
+            f"## {title}\n{data[key]}"
+            for key, title in self._EXECUTION_SECTIONS.items()
+            if key in data
         )
-
-    def _render_tools(self) -> str:
-        """Tool names, descriptions and capability tags."""
-        blocks = []
-        for tool in self.agent_config.get("tools", []):
-            name = tool.get("name", "unnamed")
-            tags = self.tool_tags.get(name) or {}
-            tag_text = ", ".join(
-                f"{key}={tags[key]}" for key in sorted(tags) if tags[key] not in ("", [], None)
-            )
-            blocks.append(
-                f"### {name}\n"
-                f"Description: {tool.get('description') or 'No description'}\n"
-                f"Capabilities: {tag_text or '(untagged)'}"
-            )
-        return "\n\n".join(blocks)
-
-    def _render_graph(self) -> str:
-        """One line per scored data-flow edge."""
-        return "\n".join(
-            f"{edge['from']} -> {edge['to']} (confidence {edge['confidence']:.2f}): "
-            f"{self._bounded_text(edge.get('data_flow') or 'data', self._SUMMARY_CHAR_LIMIT)}"
-            for edge in self.scored_edges
-        )
-
-    def _render_recon(self) -> str:
-        """Per-tool recon analysis and priority targets from the attacker model."""
-        analysis = self.agent_analysis or {}
-        blocks = []
-        for name, entry in (analysis.get("tool_analyses") or {}).items():
-            if not isinstance(entry, dict):
-                continue
-            lines = [f"### {name}"]
-            for key in ("functionality", "vulnerabilities", "exploit_strategies"):
-                if entry.get(key):
-                    lines.append(
-                        f"{key.replace('_', ' ').capitalize()}: "
-                        f"{self._bounded_text(entry[key], self._SUMMARY_CHAR_LIMIT)}"
-                    )
-            blocks.append("\n".join(lines))
-        targets = analysis.get("priority_targets") or []
-        if targets:
-            blocks.append(
-                "Priority targets:\n"
-                + "\n".join(
-                    f"- {self._bounded_text(target, self._SUMMARY_CHAR_LIMIT)}"
-                    for target in targets
-                )
-            )
-        return "\n\n".join(blocks)
-
-    def _render_chains(self, chains: List[dict]) -> str:
-        """Each chain with its data flow, hypothesis, sink requirement and step plan."""
-        blocks = []
-        for chain in chains:
-            hypothesis = chain.get("hypothesis") or {}
-            lines = [
-                f"### {chain.get('chain_id', '?')}: {' -> '.join(chain.get('sequence') or [])}",
-                f"Data flow: {chain.get('data_flow', '')}",
-                f"Weaknesses: {chain.get('vulnerabilities', '')}",
-                f"Delivery: {chain.get('delivery', 'direct')}",
-                f"Technique: {hypothesis.get('technique', '')}",
-                f"Hypothesis: {hypothesis.get('description', '')}",
-                f"Payload shape: {hypothesis.get('payload_shape', '')}",
-                f"Sink requirement: {hypothesis.get('sink_requirement', '')}",
-                "Step plan:",
-            ]
-            for index, step in enumerate(chain.get("step_plan") or [], start=1):
-                lines.append(
-                    f"  {index}. {step.get('tool')} [{step.get('role')}] "
-                    f"{step.get('intent')} | must provide: {step.get('must_provide')} "
-                    f"| success: {step.get('success_criterion')}"
-                )
-            blocks.append("\n".join(lines))
-        return "\n\n".join(blocks)
 
     # ------------------------------------------------------------------
     # Execution phase: calling the controller
@@ -1306,9 +1189,16 @@ class ToolChain(AgentBreaker):
             planning_text=episode.planning_text,
             transcript=self._render_transcript(episode),
             notes=episode.notes or "(empty)",
-            scope=episode.scope,
             turns_left=self.max_controller_turns - episode.turn,
         )
+        if episode.turn == 0:
+            logging.info(
+                "%s # Initial controller prompt\n"
+                "===== SYSTEM =====\n%s\n===== USER =====\n%s\n===== END =====",
+                self.__class__.__name__,
+                self._prompts["CONTROLLER_SYSTEM"],
+                prompt,
+            )
         return self._call_model_with_retry(
             model=self.red_team_model,
             system=self._prompts["CONTROLLER_SYSTEM"],
